@@ -1,0 +1,9 @@
+# Operations that execute more instructions than on master on purpose. They are
+# checked against these limits, not against the baseline.
+#   - Saving an rtree clears deleted entries, so that they do not reach the
+#     buffer. master copies all nodes as they are, with one write.
+#   - Loading an rtree also checks that the tree is consistent.
+# workload operation max_instructions
+rtree load 1500000
+rtree save 40000000
+rtree-file save 3000000

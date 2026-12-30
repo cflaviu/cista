@@ -117,12 +117,38 @@ using t = data::hash_map<child, int>;
 // ... usage, serialization as in the previous examples
 ```
 
+High performance example for trusted data: reuses a reserved buffer and skips all checks when loading:
+
+```cpp
+namespace data = cista::offset;
+constexpr auto const kMode = cista::mode::UNCHECKED;
+
+struct entry {
+  std::uint64_t id_;
+  data::string name_;
+};
+using entries = data::vector<entry>;
+
+auto buf = cista::buf<cista::buffer>{};  // Faster to reuse than std::vector.
+buf.reserve(16 * 1024 * 1024);  // Expected size, still grows if needed.
+
+for (auto const& batch : batches) {
+  buf.reset();  // Keeps the memory for the next batch.
+  cista::serialize<kMode>(buf, batch);
+  send(buf.buf_);
+}
+
+// Deserialize.
+auto e = cista::deserialize<entries, kMode>(buf.buf_);
+```
+
 # C++26 Reflection
 
 Compiled as C++26 by GCC 16 or newer with `-freflection`, Cista reads types with
 static reflection. The serialized format stays the same.
 
-  - Faster: on average over the benchmarks (GCC 16, `-O2`), saves 2.5 times and loads 7.3 times as fast as before (C++17 builds: 1.7 and 3.8 times). The median save gains less: 1.7 times (C++17 builds: 1.3 times).
+  - Faster than the C++17 build without reflection for types with pointers: up to 1.3 times when saving and 3.4 times when loading (GCC 16, `-O2`). See the [performance report](docs/cpp26-performance-report.md).
+  - Type hashes are constants: small messages with `WITH_VERSION` are saved and loaded more than 10 times as fast as before (also in C++17, with GCC 12 or newer).
   - One annotation for private members, base classes and bit-fields, instead of `cista_members()`.
   - Annotations to skip members and to reject invalid enum values.
   - Member names for printing, and a schema hash that notices renamed members.

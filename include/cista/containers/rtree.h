@@ -250,6 +250,49 @@ struct basic_rtree {
       return temp_rect;
     }
 
+    // Only the first count_ entries of a node carry data. The others can still
+    // hold what has been deleted: they are saved like those of a new node. (A
+    // node of the free list keeps the link to the next one in count_. Apart
+    // from the last one it cannot be told from a node in use, but
+    // add_to_free_list has cleared its entries.)
+    std::size_t n_saved_entries() const noexcept {
+      return kind_ == kind::kEndFreeList ? 0U : n_entries();
+    }
+
+    static constexpr bool is_verbatim_data(bool const converts) noexcept {
+      return std::is_integral_v<DataType> && !std::is_same_v<DataType, bool> &&
+             (sizeof(DataType) == 1U || !converts);
+    }
+
+    // True if what copy_clean makes is all that saving a node writes. Then the
+    // vector saves blocks of such copies: patching one node after the other
+    // costs more, above all in a file, where every write is a seek, too.
+    template <mode Mode>
+    static constexpr bool saved_as_clean_copy() noexcept {
+      return !endian_conversion_necessary<Mode>() &&
+             is_mode_disabled(Mode, mode::ZERO_PADDING) &&
+             is_verbatim_data(false);
+    }
+
+    void copy_clean(std::uint8_t* const to) const noexcept {
+      using Type = node;
+      auto const used = n_saved_entries();
+      auto const clear = [&](offset_t const offset, std::size_t const from,
+                             std::size_t const size) {
+        std::memset(to + offset + from, 0, size - from);
+      };
+      std::memcpy(to, this, sizeof(node));
+      clear(cista_member_offset(Type, rects_), used * sizeof(rect),
+            sizeof(rects_));
+      if (kind_ == kind::kLeaf) {
+        clear(cista_member_offset(Type, children_), used * sizeof(DataType),
+              sizeof(data_vector_t));
+      } else {
+        clear(cista_member_offset(Type, children_), used * sizeof(node_idx_t),
+              sizeof(node_vector_t));
+      }
+    }
+
     // The vector has copied all nodes as they are. What is written here are the
     // differences, in as few writes as possible.
     template <typename Ctx>
@@ -261,13 +304,7 @@ struct basic_rtree {
       auto const rects = pos + cista_member_offset(Type, rects_);
       auto const entries = pos + cista_member_offset(Type, children_);
 
-      // Only the first count_ entries of a node carry data. The others can
-      // still hold what has been deleted: they are written like those of a new
-      // node. (A node of the free list keeps the link to the next one in
-      // count_. Apart from the last one it cannot be told from a node in use,
-      // but add_to_free_list has cleared its entries.)
-      auto const used = static_cast<std::size_t>(
-          origin->kind_ == kind::kEndFreeList ? 0U : origin->n_entries());
+      auto const used = origin->n_saved_entries();
 
       if constexpr (converts) {
         c.write(pos + cista_member_offset(Type, count_),
@@ -313,10 +350,7 @@ struct basic_rtree {
                 range(first, sizeof(Type) - static_cast<std::size_t>(first))});
       }
 
-      constexpr auto const is_verbatim_integer =
-          std::is_integral_v<DataType> && !std::is_same_v<DataType, bool> &&
-          (sizeof(DataType) == 1U || !converts);
-      if constexpr (!is_verbatim_integer) {
+      if constexpr (!is_verbatim_data(converts)) {
         if (is_leaf) {
           detail::serialize_elements(c, origin->data_.data(), used, entries);
           if constexpr (is_mode_disabled(Ctx::MODE, mode::ZERO_PADDING)) {

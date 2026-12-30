@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "cista/force_inline.h"
 #include "cista/reflection/arity.h"
 #include "cista/reflection/backend.h"
 #include "cista/reflection/to_tuple.h"
@@ -14,25 +15,37 @@ namespace cista {
 
 namespace detail {
 
-#if !CISTA_HAS_BINDING_PACKS
-// C++17: up to this number of members, for_each_member goes through a tuple.
-// The tuple costs compile time, mostly for wide types. But without it, GCC
-// makes other inlining decisions for narrow types, and some workloads of
-// tools/bench/runtime.cc get slower. Clang generates equally fast code.
-#if defined(__clang__)
-inline constexpr auto const max_members_visited_as_tuple = std::size_t{0U};
-#else
-inline constexpr auto const max_members_visited_as_tuple = std::size_t{16U};
+template <typename T>
+constexpr std::size_t count_visited_members() {
+  if constexpr (!std::is_class_v<T> || !to_tuple_works_v<T>) {
+    return 0U;
+  } else if constexpr (has_cista_members_v<T>) {
+    return std::tuple_size_v<decltype(std::declval<T&>().cista_members())>;
+#if CISTA_HAS_REFLECTION
+  } else if constexpr (reflect_members_v<T>) {
+    return fields_v<T>.size();
 #endif
-#endif
+  } else {
+    return arity<T>();
+  }
+}
 
-// Calls fn(member) for every member of t, in order, without building a tuple
-// where this is as fast at run time (the tuple is the compile-time cost).
+// True for types with many members. The code that saves and loads a member is
+// forced into the function for the struct, where it is fastest. With many
+// members, the compiler would need too much time for these functions: then
+// every type of member has one function.
+template <typename T>
+inline constexpr bool is_wide_v =
+    (count_visited_members<std::remove_cv_t<T>>() > 16U);
+
+// Calls fn(member) for every member of t, in order. Without a tuple: it would
+// cost compile time, and std::apply is not always inlined.
 template <typename T, typename Fn>
-constexpr void for_each_member(T& t, Fn&& fn) {
+CISTA_FORCE_INLINE constexpr void for_each_member(T& t, Fn&& fn) {
   using Type = std::remove_const_t<T>;
   if constexpr (has_cista_members_v<Type>) {
-    std::apply([&](auto&&... args) { (fn(args), ...); }, to_tuple(t));
+    std::apply([&](auto&&... args) CISTA_LAMBDA_INLINE { (fn(args), ...); },
+               to_tuple(t));
 #if CISTA_HAS_REFLECTION
   } else if constexpr (reflect_members_v<Type>) {
     template for (constexpr auto m : fields_v<Type>) { fn(t.[:m:]); }
@@ -42,12 +55,8 @@ constexpr void for_each_member(T& t, Fn&& fn) {
     auto& [... p] = t;
     (fn(*__builtin_addressof(p)), ...);  // no bit-fields: see with_members
 #else
-    if constexpr (arity<Type>() <= max_members_visited_as_tuple) {
-      std::apply([&](auto&&... args) { (fn(args), ...); },
-                 with_members(t, tie_members{}));
-    } else {
-      with_members(t, [&](auto&... args) { (fn(args), ...); });
-    }
+    with_members(t,
+                 [&](auto&... args) CISTA_LAMBDA_INLINE { (fn(args), ...); });
 #endif
   }
 }
@@ -188,7 +197,7 @@ constexpr auto comparable_members(T& t) {
 }  // namespace detail
 
 template <typename T, typename Fn>
-void for_each_ptr_field(T& t, Fn&& fn) {
+CISTA_FORCE_INLINE void for_each_ptr_field(T& t, Fn&& fn) {
   if constexpr (std::is_pointer_v<T>) {
     if (t != nullptr) {
       for_each_ptr_field(*t, std::forward<Fn>(fn));
@@ -197,7 +206,7 @@ void for_each_ptr_field(T& t, Fn&& fn) {
     fn(t);
   } else {
     // Callbacks take auto&: hand them an lvalue pointer.
-    detail::for_each_member(t, [&](auto& member) {
+    detail::for_each_member(t, [&](auto& member) CISTA_LAMBDA_INLINE {
       auto* ptr = &member;
       fn(ptr);
     });

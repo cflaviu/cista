@@ -51,6 +51,14 @@ jobs:
             cxxflags: -DCISTA_NO_CT_TYPE_HASH
             targets: cista-test-26
             run: ./build/cista-test-26
+          - name: Reflection, FNV1A
+            # The graph tests compare with checksums of the default hash.
+            mode: Release
+            reflection: ON
+            packs: AUTO
+            hash: FNV1A
+            targets: cista-test-26
+            run: ./build/cista-test-26 "-tce=graph*"
           - name: Binding packs (C++26, no reflection)
             mode: Release
             reflection: OFF
@@ -90,7 +98,8 @@ jobs:
             -DCMAKE_CXX_FLAGS="${{ matrix.config.cxxflags }}" \
             -DCISTA_REFLECTION=${{ matrix.config.reflection }} \
             -DCISTA_BINDING_PACKS=${{ matrix.config.packs }} \
-            -DCISTA_ZERO_OUT=${{ matrix.config.zero_out || 'OFF' }}
+            -DCISTA_ZERO_OUT=${{ matrix.config.zero_out || 'OFF' }} \
+            -DCISTA_HASH=${{ matrix.config.hash || 'WYHASH' }}
 
       - name: Build
         run: cmake --build build --target ${{ matrix.config.targets }}
@@ -139,10 +148,12 @@ jobs:
           wait $legacy
           wait $engine
           cat baseline.txt engine.txt
-          # Same output everywhere, no backend above the baseline, and the
-          # engine meets its targets.
-          python3 tools/bench/compare.py --baseline baseline.txt legacy.txt
+          # Same output everywhere, no backend above the baseline (but for the
+          # exceptions), and the engine meets its targets.
           python3 tools/bench/compare.py --baseline baseline.txt \
+            --exceptions tools/bench/exceptions.txt legacy.txt
+          python3 tools/bench/compare.py --baseline baseline.txt \
+            --exceptions tools/bench/exceptions.txt \
             --targets tools/bench/targets-engine.txt engine.txt
 
       - name: Compile-time benchmark

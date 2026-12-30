@@ -1,7 +1,9 @@
 #pragma once
 
 #include <chrono>
+#include <complex>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <string>
@@ -112,7 +114,7 @@ struct hashing {
                               hash_t const seed = BASE_HASH) const {
     using Type = decay_t<T>;
     if constexpr (has_hash_v<Type>) {
-      return hash_combine(el.hash(), seed);
+      return hash_combine(seed, el.hash());
     } else if constexpr (has_seeded_hash_v<Type>) {
       return el.hash(seed);
     } else if constexpr (is_pointer_v<Type>) {
@@ -127,6 +129,12 @@ struct hashing {
       return el.size() == 0U
                  ? hash_combine(seed, 4103837467515670910ULL)
                  : hash(std::string_view{&(*begin(el)), el.size()}, seed);
+    } else if constexpr (std::is_floating_point_v<Type>) {
+      // -0.0 + 0.0 = 0.0: equal values need the same hash
+      auto const x = static_cast<double>(el) + 0.0;
+      auto bits = std::uint64_t{0U};
+      std::memcpy(&bits, &x, sizeof(x));
+      return hash_combine(seed, wyhash::mix(bits, wyhash::kSecret0));
     } else if constexpr (std::is_signed_v<Type>) {
       return hash_combine(seed, static_cast<std::int64_t>(el));
     } else if constexpr (std::is_scalar_v<Type>) {
@@ -135,7 +143,7 @@ struct hashing {
       return el.has_value() ? hashing<typename Type::value_type>{}(*el, seed)
                             : hash_combine(seed, 5867927371045383952ULL);
     } else if constexpr (has_std_hash_v<Type>) {
-      return hash_combine(std::hash<Type>()(el), seed);
+      return hash_combine(seed, std::hash<Type>()(el));
     } else if constexpr (is_iterable_v<Type>) {
       auto h = hash_combine(seed, ITERABLE_HASH);
       for (auto const& v : el) {
@@ -208,6 +216,17 @@ struct hashing<std::pair<T1, T2>> {
     hash_t h = seed;
     h = hashing<T1>{}(el.first, h);
     h = hashing<T2>{}(el.second, h);
+    return h;
+  }
+};
+
+template <typename T>
+struct hashing<std::complex<T>> {
+  constexpr hash_t operator()(std::complex<T> const& el,
+                              hash_t const seed = BASE_HASH) const noexcept {
+    hash_t h = seed;
+    h = hashing<T>{}(el.real(), h);
+    h = hashing<T>{}(el.imag(), h);
     return h;
   }
 };

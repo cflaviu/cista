@@ -15,6 +15,7 @@
 #if CISTA_HAS_REFLECTION
 
 #include <chrono>
+#include <complex>
 #include <cstdint>
 #include <algorithm>
 #include <array>
@@ -71,6 +72,7 @@ constexpr auto others = std::array{
     ^^cista::tuple<int, short>,
     ^^cista::variant<int, short>,
     ^^std::pair<int, short>,
+    ^^std::complex<float>,
     ^^std::chrono::seconds,
     ^^std::chrono::time_point<std::chrono::system_clock, std::chrono::seconds>};
 

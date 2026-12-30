@@ -208,10 +208,9 @@ consteval bool des_verbatim() {
   } else if constexpr (std::is_array_v<T>) {
     return des_verbatim_v<Ctx, std::remove_extent_t<T>>;
   } else if constexpr (std::is_scalar_v<T>) {
-    return !std::numeric_limits<T>::is_integer || word_verbatim_v<Ctx, T>;
-  } else if constexpr (std::numeric_limits<T>::is_integer) {
-    // Class types with a numeric_limits specialization (strong<int>) are
-    // converted by the generic convert_endian_and_ptr.
+    return !has_byte_order_v<T> || word_verbatim_v<Ctx, T>;
+  } else if constexpr (is_strong_v<T> && std::numeric_limits<T>::is_integer) {
+    // Converted by the generic convert_endian_and_ptr.
     return word_verbatim_v<Ctx, T>;
   } else if constexpr (is_strong_v<T>) {
     return des_verbatim_v<Ctx, typename T::value_t>;
@@ -346,8 +345,9 @@ inline constexpr bool calls_generic_deserialize_v = false;
 template <typename Ctx, typename T>
 inline constexpr bool des_children_checked_v = false;
 
+// (deserialize has checked every container, see checks_object.)
 template <typename Ctx, typename T>
-inline constexpr bool converts_own_fields_v = false;
+inline constexpr bool converts_own_fields_v = picks_own_convert<Ctx, T>::value;
 
 template <typename Ctx, typename T>
 inline constexpr bool needs_second_pass_v = true;

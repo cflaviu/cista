@@ -288,7 +288,10 @@ inline cista::byte_buf with_number(cista::byte_buf const& original,
                                    std::size_t const position,
                                    bitvec_size_t const n) {
   auto buf = original;
-  std::memcpy(&buf[position], &n, sizeof(n));
+  auto const* const bytes = reinterpret_cast<std::uint8_t const*>(&n);
+  for (auto i = std::size_t{0U}; i != sizeof(n); ++i) {
+    buf.at(position + i) = bytes[i];
+  }
   return buf;
 }
 

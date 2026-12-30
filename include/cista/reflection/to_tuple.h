@@ -6,6 +6,7 @@
 #include <tuple>
 #include <type_traits>
 
+#include "cista/force_inline.h"
 #include "cista/reflection/arity.h"
 #include "cista/reflection/backend.h"
 #include "cista/reflection/type_model.h"
@@ -112,7 +113,7 @@ constexpr auto tie_fields(T& t, std::index_sequence<I...>) {
 #if CISTA_HAS_BINDING_PACKS
 // C++26 structured binding packs (P1061): no ladder, no member limit.
 template <typename T, typename Fn>
-constexpr decltype(auto) with_members(T& t, Fn&& fn) {
+CISTA_FORCE_INLINE constexpr decltype(auto) with_members(T& t, Fn&& fn) {
   auto& [... p] = t;
   // The address of a bit-field does not compile.
   return fn(*__builtin_addressof(p)...);
@@ -120,7 +121,7 @@ constexpr decltype(auto) with_members(T& t, Fn&& fn) {
 #else
 // C++17: count the members, then bind them with a generated ladder.
 template <typename T, typename Fn>
-inline decltype(auto) bind_members(T& t, Fn&& fn) {
+CISTA_FORCE_INLINE decltype(auto) bind_members(T& t, Fn&& fn) {
   constexpr auto const a = arity<T>();
   static_assert(a <= 128, "Max. supported members: 128");
   if constexpr (a == 0) {
@@ -1605,14 +1606,15 @@ inline decltype(auto) bind_members(T& t, Fn&& fn) {
 template <typename Fn>
 struct reject_bit_fields {
   template <typename... Ts>
-  constexpr decltype(auto) operator()(Ts volatile&... p) const {
+  CISTA_FORCE_INLINE constexpr decltype(auto) operator()(
+      Ts volatile&... p) const {
     return fn_(const_cast<Ts&>(p)...);
   }
   Fn& fn_;
 };
 
 template <typename T, typename Fn>
-inline decltype(auto) with_members(T& t, Fn&& fn) {
+CISTA_FORCE_INLINE decltype(auto) with_members(T& t, Fn&& fn) {
   return bind_members(t, reject_bit_fields<std::remove_reference_t<Fn>>{fn});
 }
 #endif

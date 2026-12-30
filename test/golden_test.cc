@@ -1,9 +1,12 @@
 // Golden compatibility corpus: hashes and buffers never change.
 //
 // test/golden/hashes.txt and test/golden/buffers.bin were written by the C++17
-// legacy backend before any reflection work (1d45f71, GCC 16.2). Records are
-// only ever added, and always written with the headers of that release. Every
-// backend must:
+// legacy backend before any reflection work (1d45f71, GCC 16.2), with the hash
+// function FNV1A. hashes-wyhash.txt and buffers-wyhash.bin were written by
+// 0da1e72, which has made WYHASH the default. One exception: the 16 records of
+// big endian buffers with floating point numbers or enums are from 9a05032,
+// which has started to convert them. Records are only ever added, and always
+// written with the headers of these releases. Every backend must:
 //   - print the same type_hash, static_type_hash and canonical_type_str,
 //   - serialize the fixture values to exactly the committed bytes,
 //   - deserialize the committed bytes with all checks on, and the loaded
@@ -53,8 +56,13 @@ bool golden_write_mode() {
   return env != nullptr && std::string{env} == "1";
 }
 
-std::string golden_path(char const* file) {
-  return std::string{CISTA_GOLDEN_DIR} + "/" + file;
+// There are files for two hash functions: WYHASH, the default, and FNV1A.
+std::string golden_path(std::string const& name, char const* extension) {
+#if defined(CISTA_FNV1A)
+  return std::string{CISTA_GOLDEN_DIR} + "/" + name + extension;
+#else
+  return std::string{CISTA_GOLDEN_DIR} + "/" + name + "-wyhash" + extension;
+#endif
 }
 
 std::string hex(std::uint64_t const v) {
@@ -386,7 +394,7 @@ bytes read_file(std::string const& path) {
 }
 
 std::map<std::string, bytes> read_buffers() {
-  auto const file = read_file(golden_path("buffers.bin"));
+  auto const file = read_file(golden_path("buffers", ".bin"));
   auto records = std::map<std::string, bytes>{};
   auto pos = std::size_t{0U};
   while (pos != file.size()) {
@@ -406,9 +414,13 @@ std::map<std::string, bytes> read_buffers() {
 }
 
 constexpr bool golden_applies() {
+#if defined(CISTA_XXH3)
+  return false;
+#else
   // The corpus pins the 64 bit offset_t, little endian host layout.
   return sizeof(cista::offset_t) == 8U && sizeof(void*) == 8U &&
          cista::endian_conversion_necessary<cista::mode::NONE>() == false;
+#endif
 }
 
 // The corpus was written by GCC. Canonical type names come from
@@ -443,7 +455,7 @@ TEST_CASE("golden type hashes") {
   }
 
   if (golden_write_mode()) {
-    std::ofstream out{golden_path("hashes.txt")};
+    std::ofstream out{golden_path("hashes", ".txt")};
     REQUIRE(out.good());
     out << "# name type_hash static_type_hash canonical_type_str\n";
     for (auto const& l : lines) {
@@ -452,8 +464,8 @@ TEST_CASE("golden type hashes") {
     return;
   }
 
-  std::ifstream in{golden_path("hashes.txt")};
-  REQUIRE_MESSAGE(in.good(), "cannot open " << golden_path("hashes.txt"));
+  std::ifstream in{golden_path("hashes", ".txt")};
+  REQUIRE_MESSAGE(in.good(), "cannot open " << golden_path("hashes", ".txt"));
   auto golden = std::map<std::string, std::string>{};
   auto line = std::string{};
   while (std::getline(in, line)) {
@@ -481,7 +493,7 @@ TEST_CASE("golden buffers") {
 
   if (golden_write_mode()) {
     REQUIRE(heap_is_deterministic());
-    std::ofstream out{golden_path("buffers.bin"), std::ios::binary};
+    std::ofstream out{golden_path("buffers", ".bin"), std::ios::binary};
     REQUIRE(out.good());
     for (auto const& e : buffer_entries()) {
       auto const b = e.write_();

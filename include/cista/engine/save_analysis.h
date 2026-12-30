@@ -303,8 +303,7 @@ consteval bool ser_verbatim() {
   } else if constexpr (std::is_array_v<T>) {
     return ser_verbatim_v<Ctx, std::remove_extent_t<T>>;
   } else if constexpr (std::is_scalar_v<T>) {
-    // The generic code converts integers only (floats and enums are copied).
-    return !std::numeric_limits<T>::is_integer || word_verbatim_v<Ctx, T>;
+    return !has_byte_order_v<T> || word_verbatim_v<Ctx, T>;
   } else if constexpr (is_reflected_aggregate_v<T>) {
     if constexpr (skipped_fields_v<T>.size() != 0U) {
       return false;  // bytes to zero

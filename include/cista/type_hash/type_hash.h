@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -50,32 +51,63 @@ namespace detail {
 using hash_operand = hash_t;
 
 // Compilers limit the number of evaluation steps of every constant: a long name
-// is hashed in parts.
-struct type_name_hash {
-  static constexpr auto const kPartSize = std::size_t{4096U};
+// is processed in parts.
+inline constexpr auto const kTypeNamePartSize = std::size_t{4096U};
 
+#if defined(CISTA_FNV1A)
+// Hashes character by character: a hash can be continued with the next part.
+struct type_name_hash {
   constexpr type_name_hash next_part(std::string_view const name) const {
     auto h = h_;
     auto const end =
         canonical_type_name{name.data(), name.size()}.for_each_char(
-            end_, end_ + kPartSize, [&](char const c) {
+            end_, end_ + kTypeNamePartSize, [&](char const c) {
               h = hash_combine(h, static_cast<std::uint8_t>(c));
             });
     return {end, h};
   }
 
+  constexpr hash_t get() const { return h_; }
+
   std::size_t end_{0U};
   hash_t h_{BASE_HASH};
 };
 
-template <typename T,
-          std::size_t Part = type_str<T>().size() / type_name_hash::kPartSize>
-inline constexpr type_name_hash type_name_hash_v =
-    type_name_hash_v<T, Part - 1U>.next_part(type_str<T>());
+template <typename T>
+using type_name_state = type_name_hash;
+#else
+// Needs the whole canonical name at once.
+template <std::size_t MaxSize>
+struct canonical_name_text {
+  constexpr canonical_name_text next_part(std::string_view const name) const {
+    auto r = *this;
+    r.end_ = canonical_type_name{name.data(), name.size()}.for_each_char(
+        end_, end_ + kTypeNamePartSize,
+        [&](char const c) { r.text_[r.size_++] = c; });
+    return r;
+  }
+
+  constexpr hash_t get() const { return hash(std::string_view{text_, size_}); }
+
+  std::size_t end_{0U}, size_{0U};
+  char text_[MaxSize]{};
+};
 
 template <typename T>
-inline constexpr type_name_hash type_name_hash_v<T, 0U> =
-    type_name_hash{}.next_part(type_str<T>());
+using type_name_state = canonical_name_text<type_str<T>().size() + 1U>;
+#endif
+
+template <typename T,
+          std::size_t Part = type_str<T>().size() / kTypeNamePartSize>
+inline constexpr type_name_state<T> type_name_state_v =
+    type_name_state_v<T, Part - 1U>.next_part(type_str<T>());
+
+template <typename T>
+inline constexpr type_name_state<T> type_name_state_v<T, 0U> =
+    type_name_state<T>{}.next_part(type_str<T>());
+
+template <typename T>
+inline constexpr hash_t type_name_hash_v = type_name_state_v<T>.get();
 
 constexpr hash_operand hash_of_text(std::string_view const s) {
   return hash(s);
@@ -83,7 +115,7 @@ constexpr hash_operand hash_of_text(std::string_view const s) {
 
 template <typename T>
 constexpr hash_operand hash_of_name() {
-  return type_name_hash_v<T>.h_;
+  return type_name_hash_v<T>;
 }
 
 template <typename T>
@@ -328,6 +360,11 @@ template <typename T, typename Tag>
 struct type_hash_rule<strong<T, Tag>> : std::true_type {
   static constexpr type_hash_step steps[] = {"strong", steps_of<T>,
                                              prepend_name<Tag>()};
+};
+
+template <typename T>
+struct type_hash_rule<std::complex<T>> : std::true_type {
+  static constexpr type_hash_step steps[] = {"complex", steps_of<T>};
 };
 
 template <typename T, std::size_t Size>
