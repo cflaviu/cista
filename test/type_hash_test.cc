@@ -9,6 +9,7 @@
 #include "cista.h"
 #else
 #include "cista/containers.h"
+#include "cista/serialization.h"
 #include "cista/type_hash/static_type_hash.h"
 #include "cista/type_hash/type_hash.h"
 #endif
@@ -59,16 +60,29 @@ TEST_CASE("hash int struct != int") {
 
 TEST_CASE("hash test struct field order") {
   auto const is32 = sizeof(cista::offset_t) == 4U;
+#if defined(CISTA_FNV1A)
   CHECK((is32 ? 17656074068566830560ULL : 2060989771674233508ULL) ==
         cista::type_hash<hash_test::s1>());
   CHECK((is32 ? 9596506313732747147ULL : 8501584041991634637ULL) ==
         cista::type_hash<hash_test::s2>());
+#else
+  CHECK((is32 ? 2696068561548734112ULL : 8536315465132242898ULL) ==
+        cista::type_hash<hash_test::s1>());
+  CHECK((is32 ? 2497505724321670469ULL : 8775623280686082989ULL) ==
+        cista::type_hash<hash_test::s2>());
+#endif
 }
 
 TEST_CASE("recursive type hash does work") {
+#if defined(CISTA_FNV1A)
   CHECK((sizeof(cista::offset_t) == 4U
              ? 14245511089706209772ULL
              : 6208585983120472160ULL) == cista::type_hash<rec_hash_test::A>());
+#else
+  CHECK((sizeof(cista::offset_t) == 4U ? 12109385849585862041ULL
+                                       : 16672469778545700960ULL) ==
+        cista::type_hash<rec_hash_test::A>());
+#endif
 }
 
 namespace pinned {
@@ -156,43 +170,37 @@ struct customized {
 }  // namespace pinned
 
 // mode::WITH_VERSION and mode::WITH_STATIC_VERSION write these values: they are
-// those of the last release and must not change.
+// those of the C++17 implementation before the C++26 backends (for WYHASH: of
+// 0da1e72) and must not change. The static hashes are from 27011e4, which has
+// added the size of C arrays.
 TEST_CASE("type hashes are those of the last release") {
   struct hashes {
     cista::hash_t type_hash_, static_type_hash_;
   };
 #if defined(CISTA_XXH3)
   constexpr auto const with_arrays =
-      hashes{0xe965c85665b5e8c8ULL, 0x8ae1bae404577966ULL};
+      hashes{0xe965c85665b5e8c8ULL, 0xb6ea8655639829ceULL};
   constexpr auto const one_element_arrays =
-      hashes{0x20365e65e18a0c9eULL, 0x2cbdf5d6972d3845ULL};
+      hashes{0x20365e65e18a0c9eULL, 0x3dc4157f24431d82ULL};
   constexpr auto const everything =
-      hashes{0xba4e690105ec1893ULL, 0xcf7e547de5aece6dULL};
+      hashes{0xba4e690105ec1893ULL, 0x983056871d57e436ULL};
   constexpr auto const customized = 0x31e554dbffcde7b9ULL;
-#elif defined(CISTA_WYHASH)
+#elif defined(CISTA_FNV1A)
   constexpr auto const with_arrays =
-      hashes{0xa94290fe2ac808f7ULL, 0x66c70a04007e1eafULL};
+      hashes{0xed6f51897138a7b1ULL, 0x000d6782f9f20062ULL};
   constexpr auto const one_element_arrays =
-      hashes{0xc8edcdfa2bdcf1c8ULL, 0x3b1ba4b18589ce93ULL};
+      hashes{0x58fc669e1a023b53ULL, 0x847cc48eb22f7f6dULL};
   constexpr auto const everything =
-      hashes{0x3d6e83d350af5ee2ULL, 0x6ff83cf221717faeULL};
-  constexpr auto const customized = 0x08c802d0527ad1abULL;
-#elif defined(CISTA_WYHASH_FASTEST)
-  constexpr auto const with_arrays =
-      hashes{0x8f9e21630e25ed0cULL, 0xe031c54474043418ULL};
-  constexpr auto const one_element_arrays =
-      hashes{0xf7a9d348c4ec2320ULL, 0xe058315e517cfe16ULL};
-  constexpr auto const everything =
-      hashes{0xfd0b7fefb5c9baf0ULL, 0x9fe174a5de860486ULL};
-  constexpr auto const customized = 0xe565138dd482f222ULL;
+      hashes{0x8385c076a7f57f06ULL, 0x12396500e2e05b4cULL};
+  constexpr auto const customized = 0xf04198c9a88802beULL;
 #else
   constexpr auto const with_arrays =
-      hashes{0xed6f51897138a7b1ULL, 0x55963e91768c7da4ULL};
+      hashes{0x801b6ddcd737bb5fULL, 0x04d6bb5d8b4cb591ULL};
   constexpr auto const one_element_arrays =
-      hashes{0x58fc669e1a023b53ULL, 0xb6375ef3d1453a8bULL};
+      hashes{0x883c414a3458c8d0ULL, 0xc81f80f602723367ULL};
   constexpr auto const everything =
-      hashes{0x8385c076a7f57f06ULL, 0xc3a54e39b3c3baecULL};
-  constexpr auto const customized = 0xf04198c9a88802beULL;
+      hashes{0x176f618b312d4fd3ULL, 0x662700df4ff1cbaeULL};
+  constexpr auto const customized = 0xda38f98eb061a38fULL;
 #endif
 
   if constexpr (sizeof(cista::offset_t) == 8U && sizeof(void*) == 8U) {
@@ -239,9 +247,6 @@ TEST_CASE("type hash of large type graphs") {
   using cista::hash_combine;
   using cista::detail::combine_offset_size;
 
-  // (Not with CISTA_WYHASH_FASTEST: it reads only 12 bytes of a type name, so
-  // different types count as the same.)
-#if !defined(CISTA_WYHASH_FASTEST)
   auto const chain_hash = [](int const length) {
     auto h = cista::hash_t{cista::BASE_HASH};
     for (auto i = 0; i != length; ++i) {
@@ -252,7 +257,6 @@ TEST_CASE("type hash of large type graphs") {
   };
   CHECK(cista::type_hash<large::chain<100>>() == chain_hash(100));
   CHECK(cista::type_hash<large::chain<160>>() == chain_hash(160));
-#endif
 
   // The first element, then references to it: the third type that is visited.
   auto h = hash_combine(cista::BASE_HASH, hash("struct"), hash("struct"),
@@ -329,4 +333,33 @@ TEST_CASE("type_hash<T>() calls the function of the user every time") {
   format = 1U;
   CHECK(cista::type_hash<with_setting::user>() == a);
   CHECK(cista::type_hash<with_setting::holder>() == b);
+}
+
+// The key type of a vector_map is also the type of its size. So maps with keys
+// of 1, 4 and 8 bytes have a different layout and need different hashes.
+TEST_CASE("static type hash of a vector depends on its size type") {
+  using map8 = data::vector_map<std::uint8_t, int>;
+  using map32 = data::vector_map<std::uint32_t, int>;
+  using map64 = data::vector_map<std::uint64_t, int>;
+
+  CHECK(cista::static_type_hash<map8>() != cista::static_type_hash<map32>());
+  CHECK(cista::static_type_hash<map8>() != cista::static_type_hash<map64>());
+  CHECK(cista::static_type_hash<map32>() != cista::static_type_hash<map64>());
+
+  // A strong key has the layout of its base type, and a vector has 4 byte
+  // sizes.
+  using strong_key = cista::strong<std::uint32_t, struct strong_key_>;
+  CHECK(cista::static_type_hash<data::vector_map<strong_key, int>>() ==
+        cista::static_type_hash<map32>());
+  CHECK(cista::static_type_hash<data::vector<int>>() ==
+        cista::static_type_hash<map32>());
+
+  // 300 entries saved with 4 byte sizes can't be loaded with 1 byte sizes (the
+  // size would be 300 % 256 = 44).
+  constexpr auto const kMode = cista::mode::WITH_STATIC_VERSION;
+  auto m = map32{};
+  m.resize(300U);
+  auto buf = cista::serialize<kMode>(m);
+  CHECK_THROWS((cista::deserialize<map8, kMode>(buf)));
+  CHECK(cista::deserialize<map32, kMode>(buf)->size() == 300U);
 }

@@ -599,6 +599,63 @@ TEST_CASE("functions that return what Cista's function returns: constrained") {
 }
 #endif
 
+// -- functions for a strong type ----------------------------------------------
+
+namespace strong_functions {
+
+enum class level : std::uint16_t { high = 0x0304 };
+
+// Checks a value, does not visit it, or saves it with a function of its own.
+struct checked {};
+struct hidden {};
+struct saved {};
+
+template <typename Ctx, typename T>
+void check_state(Ctx const&, cista::strong<T, checked>*) {}
+
+template <typename Ctx, typename T, typename Fn>
+void recurse(Ctx&, cista::strong<T, hidden>*, Fn&&) {}
+
+template <typename Ctx, typename T>
+void serialize(Ctx& c, cista::strong<T, saved> const* el,
+               cista::offset_t const pos) {
+  cista::serialize(c, &el->v_, pos);
+}
+
+template <typename Tag>
+struct numbers {
+  cista::strong<float, Tag> f_;
+  cista::strong<double, Tag> d_;
+  cista::strong<std::int32_t, Tag> i_;
+  cista::strong<level, Tag> e_;
+  data::vector<cista::strong<float, Tag>> more_;
+};
+
+}  // namespace strong_functions
+
+TEST_CASE_TEMPLATE(
+    "the value of a strong type with a function of the user is converted", Tag,
+    strong_functions::checked, strong_functions::hidden,
+    strong_functions::saved) {
+  using namespace strong_functions;
+  constexpr auto const MODE = cista::mode::SERIALIZE_BIG_ENDIAN;
+  auto x = numbers<Tag>{};
+  x.f_.v_ = 1.5F;
+  x.d_.v_ = 2.25;
+  x.i_.v_ = 0x01020304;
+  x.e_.v_ = level::high;
+  x.more_.resize(2U);
+  x.more_[1].v_ = 3.5F;
+  auto buf = cista::serialize<MODE>(x);
+  auto const* l = cista::deserialize<numbers<Tag>, MODE>(buf);
+  CHECK(l->f_.v_ == 1.5F);
+  CHECK(l->d_.v_ == 2.25);
+  CHECK(l->i_.v_ == 0x01020304);
+  CHECK(l->e_.v_ == level::high);
+  REQUIRE(l->more_.size() == 2U);
+  CHECK(l->more_[1].v_ == 3.5F);
+}
+
 // -- aggregates that take their members from a base class ---------------------
 
 namespace derived {

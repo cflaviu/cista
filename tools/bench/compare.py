@@ -2,7 +2,8 @@
 """Gates the run-time benchmark.
 
   compare.py --baseline baseline.txt current.txt [more.txt ...]
-             [--targets targets.txt] [--tolerance 0.05]
+             [--targets targets.txt] [--exceptions exceptions.txt]
+             [--tolerance 0.05]
              [--allow-missing-counts]
 
 Inputs are outputs of cista-bench-runtime. Checks:
@@ -12,6 +13,8 @@ Inputs are outputs of cista-bench-runtime. Checks:
      within the tolerance (never slower than today's code);
   3. optionally, the instruction counts stay at or below absolute targets,
      given as lines "workload operation max_instructions".
+Operations in the exceptions file (same format) have to stay below the limit
+that it gives them, instead of check 2.
 
 Instruction counts are used because wall time is too noisy. A benchmark that
 could not count (no perf_event_open: it prints -1) fails checks 2 and 3,
@@ -40,11 +43,24 @@ def read(path):
     return backend, rows
 
 
+def read_limits(path):
+    limits = {}
+    if path:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    w, op, limit = line.split()
+                    limits[(w, op)] = int(limit)
+    return limits
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--baseline", required=True)
     ap.add_argument("--targets")
+    ap.add_argument("--exceptions")
     ap.add_argument("--tolerance", type=float, default=0.05)
     ap.add_argument("--allow-missing-counts", action="store_true")
     ap.add_argument("current", nargs="+")
@@ -52,14 +68,8 @@ def main():
 
     base_name, base = read(args.baseline)
     failures = 0
-    targets = {}
-    if args.targets:
-        with open(args.targets) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    w, op, limit = line.split()
-                    targets[(w, op)] = int(limit)
+    targets = read_limits(args.targets)
+    exceptions = read_limits(args.exceptions)
 
     for path in args.current:
         name, cur = read(path)
@@ -86,7 +96,9 @@ def main():
             else:
                 ratio = c["instr"] / max(b["instr"], 1)
                 status = "ok"
-                if c["instr"] > b["instr"] * (1.0 + args.tolerance) + 64:
+                max_instr = exceptions.get(
+                    key, b["instr"] * (1.0 + args.tolerance) + 64)
+                if c["instr"] > max_instr:
                     status = "SLOWER"
                     failures += 1
                 print(f"  {status:9} {label}: {c['instr']:>12} instr "

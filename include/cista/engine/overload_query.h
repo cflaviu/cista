@@ -5,6 +5,7 @@
 // for a container, or a function of the user?
 
 #include <chrono>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -152,6 +153,7 @@ CISTA_TWINS_FN_LAST((typename T, std::size_t Size), (array<T, Size>));
 CISTA_TWINS_FN_LAST((typename A, typename B), (pair<A, B>));
 CISTA_TWINS_FN_LAST((typename A, typename B), (std::pair<A, B>));
 CISTA_TWINS_FN_LAST((typename T, typename Tag), (strong<T, Tag>));
+CISTA_TWINS_FN_LAST((typename T), (std::complex<T>));
 CISTA_TWINS_FN_LAST((typename Rep, typename Period),
                     (std::chrono::duration<Rep, Period>));
 CISTA_TWINS_FN_LAST((typename Clock, typename Dur),
@@ -302,3 +304,53 @@ struct has_recurse<
     : std::true_type {};
 
 }  // namespace cista::detail::overload_query
+
+// The same question with twins of Cista's convert_endian_and_ptr for its
+// containers with pointer members: if the call picks one of Cista's functions,
+// it is ambiguous now. The signatures have to be the ones in serialization.h.
+namespace cista::detail::own_convert_query {
+
+template <typename Ctx, typename T>
+void convert_endian_and_ptr(Ctx const&, T*);
+template <typename Ctx, typename T, template <typename> typename Ptr,
+          bool Indexed, typename TemplateSizeType>
+void convert_endian_and_ptr(Ctx const&,
+                            basic_vector<T, Ptr, Indexed, TemplateSizeType>*);
+template <typename Ctx, typename Ptr>
+void convert_endian_and_ptr(Ctx const&, generic_string<Ptr>*);
+template <typename Ctx, typename Ptr>
+void convert_endian_and_ptr(Ctx const&, basic_string<Ptr>*);
+template <typename Ctx, typename Ptr>
+void convert_endian_and_ptr(Ctx const&, basic_string_view<Ptr>*);
+template <typename Ctx, typename Ptr>
+void convert_endian_and_ptr(Ctx const&, generic_cstring<Ptr>*);
+template <typename Ctx, typename Ptr>
+void convert_endian_and_ptr(Ctx const&, basic_cstring<Ptr>*);
+template <typename Ctx, typename T, typename Ptr>
+void convert_endian_and_ptr(Ctx const&, basic_unique_ptr<T, Ptr>*);
+template <typename Ctx, typename T, template <typename> typename Ptr,
+          typename GetKey, typename GetValue, typename Hash, typename Eq>
+void convert_endian_and_ptr(Ctx const&,
+                            hash_storage<T, Ptr, GetKey, GetValue, Hash, Eq>*);
+
+template <typename Ctx, typename T, typename = void>
+struct picks_another : std::false_type {};
+template <typename Ctx, typename T>
+struct picks_another<Ctx, T,
+                     std::void_t<decltype(convert_endian_and_ptr(
+                         std::declval<Ctx const&>(), std::declval<T*>()))>>
+    : std::true_type {};
+
+}  // namespace cista::detail::own_convert_query
+
+namespace cista::detail {
+
+// True if convert_endian_and_ptr for T is Cista's own for a container with
+// pointer members, not a function of the user.
+template <typename Ctx, typename T>
+struct picks_own_convert
+    : std::conjunction<
+          overload_query::has_convert<Ctx, T>,
+          std::negation<own_convert_query::picks_another<Ctx, T>>> {};
+
+}  // namespace cista::detail

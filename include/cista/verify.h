@@ -6,6 +6,7 @@
 #include "cista/attributes.h"
 #include "cista/cista_exception.h"
 #include "cista/exception.h"
+#include "cista/force_inline.h"
 
 namespace cista {
 
@@ -17,7 +18,7 @@ namespace detail {
 
 }  // namespace detail
 
-inline void verify(bool const condition, char const* msg) {
+CISTA_FORCE_INLINE void verify(bool const condition, char const* msg) {
   if (!condition) {
     detail::throw_verify_failed(msg);
   }

@@ -6,8 +6,10 @@
 // container.
 
 #include <chrono>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -20,6 +22,14 @@
 
 namespace cista::detail {
 
+// True for numbers and enums: they are saved in the byte order of the mode. (A
+// strong<> that is not an integer leaves this to its value.)
+template <typename T>
+inline constexpr bool has_byte_order_v =
+    sizeof(T) != 1U && (std::is_integral_v<T> || std::is_enum_v<T> ||
+                        (std::is_floating_point_v<T> && sizeof(T) <= 8U) ||
+                        (is_strong_v<T> && std::numeric_limits<T>::is_integer));
+
 template <typename T, mode Mode>
 struct is_verbatim_integer_vector : std::false_type {};
 
@@ -30,35 +40,23 @@ struct is_verbatim_integer_vector<basic_vector<T, Ptr, Indexed, SizeType>, Mode>
                          (sizeof(T) == 1 ||
                           !endian_conversion_necessary<Mode>())> {};
 
-// True if a T owns memory: loading claims it, so that no two owners share it.
+// True if a T can contain another T: loading counts how deeply such containers
+// are nested. (Not for strings, and not for containers of numbers.)
 template <typename T>
-struct is_owner : std::false_type {};
+struct can_contain_itself : std::false_type {};
 
 template <typename T, template <typename> typename Ptr, bool Indexed,
           typename SizeType>
-struct is_owner<basic_vector<T, Ptr, Indexed, SizeType>> : std::true_type {};
-
-template <typename Ptr>
-struct is_owner<generic_string<Ptr>> : std::true_type {};
-
-template <typename Ptr>
-struct is_owner<basic_string<Ptr>> : std::true_type {};
-
-template <typename Ptr>
-struct is_owner<basic_string_view<Ptr>> : std::true_type {};
-
-template <typename Ptr>
-struct is_owner<generic_cstring<Ptr>> : std::true_type {};
-
-template <typename Ptr>
-struct is_owner<basic_cstring<Ptr>> : std::true_type {};
+struct can_contain_itself<basic_vector<T, Ptr, Indexed, SizeType>>
+    : std::bool_constant<!std::is_scalar_v<T>> {};
 
 template <typename T, typename Ptr>
-struct is_owner<basic_unique_ptr<T, Ptr>> : std::true_type {};
+struct can_contain_itself<basic_unique_ptr<T, Ptr>>
+    : std::bool_constant<!std::is_scalar_v<T>> {};
 
 template <typename T, template <typename> typename Ptr, typename GetKey,
           typename GetValue, typename Hash, typename Eq>
-struct is_owner<hash_storage<T, Ptr, GetKey, GetValue, Hash, Eq>>
+struct can_contain_itself<hash_storage<T, Ptr, GetKey, GetValue, Hash, Eq>>
     : std::true_type {};
 
 // A type can have a function `bool cista_is_consistent() const`: loading calls
@@ -77,7 +75,7 @@ inline constexpr bool has_consistency_check_v = has_consistency_check<T>::value;
 #if CISTA_HAS_REFLECTION
 
 // True if the words of a T need no byte swap in this context. For numbers
-// that Cista always converts (floats inside of structs are never converted).
+// that a container converts itself.
 template <typename Ctx, typename T>
 inline constexpr bool word_verbatim_v =
     sizeof(T) == 1U || !endian_conversion_necessary<Ctx::MODE>();
@@ -136,6 +134,9 @@ struct container_model<tuple<T...>>
     : model_of<storage_kind::object, type_list<T...>> {};
 template <typename T, typename Tag>
 struct container_model<strong<T, Tag>>
+    : model_of<storage_kind::object, type_list<T>> {};
+template <typename T>
+struct container_model<std::complex<T>>
     : model_of<storage_kind::object, type_list<T>> {};
 template <std::size_t Size>
 struct container_model<bitset<Size>>

@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "cista/buffer.h"
+#include "cista/checksum.h"
 #include "cista/chunk.h"
 #include "cista/hash.h"
 #include "cista/offset_t.h"
@@ -113,10 +114,9 @@ struct file {
   }
 
   std::uint64_t checksum(offset_t const start = 0) const {
-    constexpr auto const block_size = 512U * 1024U;  // 512kB
     auto c = BASE_HASH;
-    char buf[block_size];
-    chunk(block_size, size_ - static_cast<std::size_t>(start),
+    char buf[kChecksumBlockSize];
+    chunk(kChecksumBlockSize, size_ - static_cast<std::size_t>(start),
           [&](auto const from, auto const size) {
             OVERLAPPED overlapped{};
             overlapped.Offset = static_cast<DWORD>(start + from);
@@ -194,6 +194,8 @@ struct file {
     return offset;
   }
 
+  void flush() {}
+
   HANDLE f_{nullptr};
   std::size_t size_{0U};
 };
@@ -264,13 +266,11 @@ struct file {
   }
 
   std::uint64_t checksum(offset_t const start = 0) const {
-    constexpr auto const block_size =
-        static_cast<std::size_t>(512U * 1024U);  // 512kB
     verify(size_ >= static_cast<std::size_t>(start), "invalid checksum offset");
     verify(!std::fseek(f_, static_cast<long>(start), SEEK_SET), "fseek error");
     auto c = BASE_HASH;
-    char buf[block_size];
-    chunk(block_size, size_ - static_cast<std::size_t>(start),
+    char buf[kChecksumBlockSize];
+    chunk(kChecksumBlockSize, size_ - static_cast<std::size_t>(start),
           [&](auto const, auto const s) {
             verify(std::fread(buf, 1U, s, f_) == s, "invalid read");
             c = hash(std::string_view{buf, s}, c);
@@ -307,6 +307,8 @@ struct file {
     size_ = curr_offset + size;
     return static_cast<offset_t>(curr_offset);
   }
+
+  void flush() { verify(std::fflush(f_) == 0, "flush error"); }
 
   FILE* f_{nullptr};
   std::size_t size_{0U};

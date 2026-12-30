@@ -1,5 +1,7 @@
 #pragma once
 
+#include <complex>
+
 #include "cista/containers.h"
 #include "cista/decay.h"
 #include "cista/hash.h"
@@ -64,11 +66,12 @@ template <typename T, std::size_t NMaxTypes>
 constexpr hash_data<NMaxTypes> static_type_hash(T const*,
                                                 hash_data<NMaxTypes>) noexcept;
 
-// (An array that the C++17 backend accepts is hashed as a pointer.)
 template <std::size_t NMaxTypes, typename... Ts>
 constexpr auto hash_type_list(detail::type_list<Ts...>,
                               hash_data<NMaxTypes> h) noexcept {
-  ((h = static_type_hash(null<std::decay_t<Ts>>(), h)), ...);
+  ((h = static_type_hash(null<std::remove_cv_t<std::remove_reference_t<Ts>>>(),
+                         h)),
+   ...);
   return h;
 }
 
@@ -137,6 +140,13 @@ constexpr auto static_type_hash(std::pair<A, B> const*,
   return h;
 }
 
+template <typename T, std::size_t NMaxTypes>
+constexpr auto static_type_hash(std::complex<T> const*,
+                                hash_data<NMaxTypes> h) noexcept {
+  h = h.combine(hash("complex"));
+  return static_type_hash(null<T>(), h);
+}
+
 template <typename Clock, typename Duration, std::size_t NMaxTypes>
 constexpr auto static_type_hash(std::chrono::time_point<Clock, Duration> const*,
                                 hash_data<NMaxTypes> h) noexcept {
@@ -153,12 +163,21 @@ constexpr auto static_type_hash(array<T, Size> const*,
   return h.combine(hash("array")).combine(Size);
 }
 
+template <typename T, std::size_t Size, std::size_t NMaxTypes>
+constexpr auto static_type_hash(T (*)[Size], hash_data<NMaxTypes> h) noexcept {
+  h = static_type_hash(null<T>(), h);
+  return h.combine(hash("array")).combine(Size);
+}
+
 template <typename T, template <typename> typename Ptr, bool Indexed,
           typename TemplateSizeType, std::size_t NMaxTypes>
 constexpr auto static_type_hash(
     basic_vector<T, Ptr, Indexed, TemplateSizeType> const*,
     hash_data<NMaxTypes> h) noexcept {
   h = h.combine(hash("vector"));
+  if constexpr (sizeof(TemplateSizeType) != sizeof(std::uint32_t)) {
+    h = h.combine(sizeof(TemplateSizeType));
+  }
   return static_type_hash(null<T>(), h);
 }
 

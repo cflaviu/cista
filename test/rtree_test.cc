@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <fstream>
@@ -18,6 +19,7 @@
 #else
 #include "cista/containers/rtree.h"
 #include "cista/serialization.h"
+#include "cista/targets/file.h"
 #endif
 
 namespace cista {
@@ -1122,9 +1124,9 @@ TEST_SUITE("rtree") {
     check(std::integral_constant<mode, mode::ZERO_PADDING>{}, float{});
   }
 
-  // A node only writes what differs from the copy that the vector has made. In
-  // a file, every write is a seek, too.
-  TEST_CASE("a node is saved with few writes") {
+  // The vector saves blocks of nodes, without a patch for every node. In a
+  // file, every write is a seek, too.
+  TEST_CASE("nodes are saved with few writes") {
     using tree_t = cista::offset::rtree<std::uint64_t>;
     auto const corner = [](unsigned const i) {
       return tree_t::coord_t{static_cast<float>(i % 100U),
@@ -1139,15 +1141,65 @@ TEST_SUITE("rtree") {
     }
     REQUIRE(t.nodes_.size() > 100U);
 
-    // Two for the rectangles that are not in use and two for the entries. The
-    // tree itself needs a few more.
     auto target = counting_target{};
     cista::serialize(target, t);
-    CHECK(target.n_writes_ <= 4U * t.nodes_.size() + 100U);
+    CHECK(target.n_writes_ < 50U);
     CHECK(target.buf_ == cista::serialize(t));
   }
 
   // Every byte of a saved node: the entries in use, and zeros behind them.
+  // The nodes are saved in blocks of 1 MiB.
+  TEST_CASE("a tree of several blocks") {
+    using tree_t = cista::offset::rtree<std::uint64_t>;
+    auto const corner = [](std::uint64_t const i) {
+      return tree_t::coord_t{static_cast<float>(i % 251U),
+                             static_cast<float>(i / 251U)};
+    };
+    constexpr auto const n = std::uint64_t{60'000U};
+    auto t = tree_t{};
+    for (auto i = std::uint64_t{0U}; i != n; ++i) {
+      t.insert(corner(i), corner(i), i);
+    }
+    for (auto i = std::uint64_t{0U}; i < n; i += 3U) {
+      t.delete_element(corner(i), corner(i), i);
+    }
+
+    auto buf = cista::serialize(t);
+    CHECK(buf.size() > 2U * (std::size_t{1U} << 20U));
+    {
+      auto f = cista::file{"rtree_blocks.bin", "w+"};
+      cista::serialize(f, t);
+      CHECK(f.size() == buf.size());
+      auto const content = f.content();
+      CHECK(std::equal(buf.begin(), buf.end(), content.begin()));
+    }
+    std::remove("rtree_blocks.bin");
+
+    auto const* const l = cista::deserialize<tree_t>(buf);
+    REQUIRE(l->nodes_.size() == t.nodes_.size());
+    for (auto const& node : l->nodes_) {
+      if (node.kind_ == tree_t::kind::kLeaf) {
+        for (auto i = node.count_; i < node.data_.size(); ++i) {
+          REQUIRE(node.data_[i] == 0U);
+          REQUIRE(node.rects_[i].min_ == tree_t::coord_t{});
+          REQUIRE(node.rects_[i].max_ == tree_t::coord_t{});
+        }
+      }
+    }
+    auto found = std::vector<std::uint64_t>{};
+    l->search({0.0F, 0.0F}, {1000.0F, 1000.0F},
+              [&](tree_t::coord_t const&, tree_t::coord_t const&,
+                  std::uint64_t const x) {
+                found.push_back(x);
+                return true;
+              });
+    std::sort(found.begin(), found.end());
+    REQUIRE(found.size() == n - n / 3U);
+    for (auto i = std::size_t{0U}; i != found.size(); ++i) {
+      REQUIRE(found[i] == i / 2U * 3U + 1U + i % 2U);
+    }
+  }
+
   TEST_CASE("a saved node holds the entries in use and nothing else") {
     auto const check = [](auto const mode, auto const num, auto const max_items,
                           auto const to_data) {
