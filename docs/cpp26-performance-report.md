@@ -31,6 +31,10 @@ compares with `4d94489`.
 - **Where reflection helps most:** loading `forest` with `DEEP_CHECK` (3.6×),
   `forest` (1.7×), `raw-pointers` and `deep-nesting` (1.5×), `strings` and
   `wide-strings` (1.4×), and saving `forest` (1.4×).
+- **Saving big-endian vectors of numbers** takes 32% less time at `-O2`, and 44%
+  less if the compiler may use SSSE3. The tables of sections 2 and 4 show less,
+  because they include a copy of the buffer: see "Big-endian numbers in detail"
+  in section 2.
 - **Some results are slower than on `master`:**
   - Saving an `rtree` to a file takes 0.45 to 0.47 ms instead of 0.39 ms.
     `reflection` clears deleted entries, so that they do not reach the file;
@@ -137,6 +141,39 @@ by the build. Section 7 describes the workloads.
   part of the gain, mostly for large vectors such as `pods` and `recs`.
 - `rtree` nodes are saved in blocks of 1 MiB, from copies in which deleted
   entries are cleared.
+
+### Big-endian numbers in detail
+
+`ints-big-endian` gains only 5% to 7% when saving, although it executes 36% fewer
+instructions (section 3). The copy of the finished buffer, 20 MB in this
+workload, hides most of the difference. This is the same vector of 5,000,000
+integers, saved into a buffer with reserved memory and without that copy:
+
+| Compiler flags | Build | Instructions per integer | Time | Gain |
+|---|---|---:|---:|---:|
+| `-O2` | master C++17 | 14.4 | 4.16 ms | |
+| | reflection C++17 | 9.2 | 2.84 ms | 1.46× |
+| | reflection C++26 | 9.2 | 2.82 ms | 1.48× |
+| `-O2 -mssse3` | master C++17 | 14.4 | 4.19 ms | |
+| | reflection C++17 | 3.2 | 2.35 ms | 1.78× |
+| | reflection C++26 | 3.2 | 2.32 ms | 1.81× |
+| `-O3 -march=native` | master C++17 | 15.4 | 4.30 ms | |
+| | reflection C++17 | 0.9 | 2.26 ms | 1.90× |
+| | reflection C++26 | 0.9 | 2.27 ms | 1.89× |
+
+- `master` writes each converted number on its own, and checks the bounds of the
+  buffer every time. `reflection` converts 64 numbers in a local array and writes
+  them with one check.
+- The loop over these 64 numbers has no other exit, so the compiler can convert
+  several numbers at once if SSSE3 or newer is allowed. The flags do not help
+  `master`.
+- This applies to vectors of numbers and to wide strings. Structs are converted
+  member by member in every build: `pods-big-endian` executes 1% more
+  instructions than on `master`.
+- Loading is the same in all builds (section 3).
+
+Best of 8 rounds of 20 saves each, in random order. The slowest round was at most
+6% above the best, except for one of 11%. Section 8 has the program.
 
 ## 3. Instructions at `-O2`
 
@@ -410,4 +447,40 @@ python3 tools/bench/compare.py --baseline "$tmp/master17.txt" \
 
 python3 tools/bench/wide_structs.py --cxx g++-16 --std c++17 --opt=-O2 \
   --op serialize+deserialize --perf --include "$tmp/include"
+```
+
+The numbers of "Big-endian numbers in detail" are from this program. Compile it
+like the benchmark above, with the flags of the table, and pass the number of
+saves (20):
+
+```cpp
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+#include "cista/containers/vector.h"
+#include "cista/serialization.h"
+
+int main(int, char** argv) {
+  auto const saves = std::atoi(argv[1]);
+  auto v = cista::offset::vector<std::uint32_t>{};
+  v.resize(5'000'000U);
+  for (auto i = 0U; i != v.size(); ++i) {
+    v[i] = i * 2654435761U;
+  }
+  auto best = 1e9;
+  auto sum = 0U;
+  for (auto i = 0; i != saves; ++i) {
+    auto const start = std::chrono::steady_clock::now();
+    auto b = cista::buf<cista::byte_buf>{};
+    b.reserve(v.size() * 4U + 64U);
+    cista::serialize<cista::mode::SERIALIZE_BIG_ENDIAN>(b, v);
+    auto const end = std::chrono::steady_clock::now();
+    sum += b[20U];
+    auto const ms = std::chrono::duration<double, std::milli>(end - start);
+    best = ms.count() < best ? ms.count() : best;
+  }
+  std::printf("%.2f ms (%u)\n", best, sum);
+}
 ```
