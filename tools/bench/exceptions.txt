@@ -12,3 +12,4 @@ rtree load 1500000
 rtree save 40000000
 rtree-file save 3000000
 strings save 26000000
+strings-shuffled save 26000000
