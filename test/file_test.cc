@@ -1,14 +1,20 @@
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "doctest.h"
 
 #ifdef SINGLE_HEADER
 #include "cista.h"
 #else
+#include "cista/containers/string.h"
+#include "cista/containers/unique_ptr.h"
 #include "cista/containers/vector.h"
 #include "cista/reflection/for_each_field.h"
 #include "cista/serialization.h"
@@ -144,5 +150,196 @@ TEST_CASE("file save to a full disk") {
 
   auto f = file{"/dev/full", "w+"};
   CHECK_THROWS(cista::serialize(f, t));
+}
+#endif
+
+// While saving, a file keeps only the blocks in memory that were used last (64
+// blocks of 64 kB). So the tests below use larger objects, with offsets that
+// are set when their block is not in memory anymore.
+namespace {
+
+struct level {
+  offset::vector<std::uint32_t> numbers_;
+  offset::unique_ptr<level> next_;
+  offset::vector<offset::string> names_;
+};
+
+// The numbers and the next level are written before the names. So every level
+// is in another block, and the offset of its names is set when all levels
+// behind it have been written.
+offset::unique_ptr<level> make_levels(std::size_t const n) {
+  auto first = offset::unique_ptr<level>{};
+  for (auto i = std::size_t{0U}; i != n; ++i) {
+    auto l = offset::make_unique<level>();
+    l->numbers_.resize(20000U, static_cast<std::uint32_t>(i));
+    for (auto j = std::size_t{0U}; j != (i == n / 2U ? 10000U : 50U); ++j) {
+      l->names_.emplace_back("too long to be stored in the string itself: " +
+                             std::to_string(i * j));
+    }
+    l->next_ = std::move(first);
+    first = std::move(l);
+  }
+  return first;
+}
+
+template <typename A, typename B>
+bool is_equal(A const& a, B const& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+}  // namespace
+
+TEST_CASE("a large object has the same bytes in a file and in memory") {
+  constexpr auto const FILENAME = "file_large_object.bin";
+  constexpr auto const MODE = mode::WITH_INTEGRITY;
+
+  auto const levels = make_levels(100U);
+  auto const expected = serialize<MODE>(levels);
+  REQUIRE(expected.size() > 2U * 64U * 65536U);
+
+  {
+    // The checksum is written after the file has been read to compute it.
+    auto f = file{FILENAME, "w+"};
+    serialize<MODE>(f, levels);
+    CHECK(f.size() == expected.size());
+    CHECK(is_equal(f.content(), expected));
+  }
+
+  auto b = file{FILENAME, "r"}.content();
+  CHECK(is_equal(b, expected));
+  auto const& loaded = *deserialize<offset::unique_ptr<level>, MODE>(b);
+  CHECK(loaded->names_ == levels->names_);
+  CHECK(loaded->next_->numbers_ == levels->next_->numbers_);
+
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+TEST_CASE("a large object is written behind the content of a file") {
+  constexpr auto const FILENAME = "file_append_object.bin";
+
+  auto const levels = make_levels(70U);
+  for (auto const size : {13U, 200001U}) {
+    auto const before = std::vector<std::uint8_t>(size, 0xAAU);
+    auto expected = buf<byte_buf>{};
+    expected.write(before.data(), before.size());
+    serialize(expected, levels);
+
+    {
+      auto f = file{FILENAME, "w+"};
+      f.write(before.data(), before.size(), 1U);
+    }
+    {
+      auto f = file{FILENAME, "r+"};
+      serialize(f, levels);
+    }
+    CHECK(is_equal(file{FILENAME, "r"}.content(), expected.buf_));
+  }
+
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+// Random writes, compared with the same writes to memory: with and without an
+// alignment, up to several blocks at once, with values that are in two blocks.
+TEST_CASE("cached writes to a file") {
+  constexpr auto const FILENAME = "file_cached_writes.bin";
+
+  auto rnd = std::mt19937{42U};
+  auto const below = [&](std::size_t const n) { return rnd() % n; };
+  auto src = std::vector<std::uint8_t>(400000U);
+  for (auto& byte : src) {
+    byte = static_cast<std::uint8_t>(rnd());
+  }
+
+  auto f = file{FILENAME, "w+"};
+  auto expected = std::vector<std::uint8_t>{};
+  auto const append = [&](std::size_t const max_size) {
+    auto const size = std::size_t{1U + below(max_size)};
+    auto const from = static_cast<std::ptrdiff_t>(below(src.size() - size));
+    auto const alignment = std::size_t{1U} << below(5U);
+    auto const pos = (expected.size() + alignment - 1U) / alignment * alignment;
+    CHECK(f.write(&src[static_cast<std::size_t>(from)], size, alignment) ==
+          static_cast<offset_t>(pos));
+    expected.resize(pos);
+    expected.insert(end(expected), begin(src) + from,
+                    begin(src) + from + static_cast<std::ptrdiff_t>(size));
+  };
+  auto const change = [&](auto const value) {
+    auto const pos = std::size_t{below(expected.size() - sizeof(value))};
+    f.write(pos, value);
+    std::memcpy(&expected[pos], &value, sizeof(value));
+  };
+
+  for (auto i = 0U; i != 7U; ++i) {
+    append(100U);
+    f.start_caching();
+    for (auto j = 0U; j != 30U; ++j) {
+      append(j % 15U == 0U ? 300000U : 50000U);
+      for (auto k = 0U; k != 8U; ++k) {
+        append(100U);
+        change(static_cast<std::uint8_t>(rnd()));
+        change(static_cast<std::uint32_t>(rnd()));
+        change(std::uint64_t{rnd()} * rnd());
+      }
+    }
+    if (i % 3U == 0U) {
+      auto const start = std::size_t{below(expected.size())};
+      CHECK(f.checksum(static_cast<offset_t>(start)) ==
+            checksum(std::string_view{
+                reinterpret_cast<char const*>(&expected[start]),
+                expected.size() - start}));
+      change(std::uint64_t{rnd()});
+    }
+    if (i % 4U == 0U) {
+      f = file{};
+      f = file{FILENAME, "r+"};
+    } else if (i % 4U == 1U) {
+      f.flush();
+      change(static_cast<std::uint32_t>(rnd()));
+    }
+    CHECK(is_equal(f.content(), expected));
+  }
+
+  f = file{};
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+// Every write to a file that is only open for reading fails. The error occurs
+// while writing a large object, and at the end of writing a small one.
+TEST_CASE("errors while saving to a file") {
+  constexpr auto const FILENAME = "file_read_only.bin";
+  {
+    file{FILENAME, "w+"}.write("hello", 5U, 1U);
+  }
+
+  auto numbers = offset::vector<std::uint64_t>{};
+  numbers.resize(100000U);
+  auto names = offset::vector<offset::string>{};
+  names.resize(1000U, "one of a few names that fit into one block");
+
+  {
+    auto f = file{FILENAME, "r"};
+    CHECK_THROWS(serialize(f, *make_levels(70U)));
+    CHECK_THROWS(serialize(f, numbers));
+    CHECK_THROWS(serialize(f, names));
+  }
+  CHECK(file{FILENAME, "r"}.size() == 5U);
+
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+#ifndef _WIN32
+// Blocks that are not in memory anymore cannot be read. They are changed in the
+// file.
+TEST_CASE("a large object is saved to a file that is only open for writing") {
+  constexpr auto const FILENAME = "file_write_only.bin";
+
+  auto const levels = make_levels(100U);
+  {
+    auto f = file{FILENAME, "w"};
+    serialize(f, levels);
+  }
+  CHECK(is_equal(file{FILENAME, "r"}.content(), serialize(levels)));
+
+  CHECK(std::remove(FILENAME) == 0);
 }
 #endif

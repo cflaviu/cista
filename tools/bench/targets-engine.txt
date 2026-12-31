@@ -1,8 +1,16 @@
 # Absolute instruction targets for the reflection engine. They encode the
-# shape of the result, not the exact numbers, so they hold on any x86-64 machine:
+# shape of the result, not the exact numbers, so they hold on any x86-64 machine
+# with AVX2:
 #   - loading a vector of plain structs is a bounds check, not a loop;
 #   - WITH_VERSION costs an 8-byte write, not a type hash computation;
-#   - an rtree node is saved with a few block writes, not one per entry.
+#   - an rtree node is saved with a few block writes, not one per entry;
+#   - a small message is saved without calling the buffer for every write;
+#   - loading compares each pointer with its prediction and checks nothing else;
+#   - raw pointers need only one pass if the memory blocks are in order;
+#   - big-endian structs are converted 32 bytes at a time, not by the number;
+#   - the control bytes of a hash table are read eight at a time;
+#   - pointers are resolved with one table, which does not grow;
+#   - a file gets blocks, not one write for every offset.
 # workload operation max_instructions
 pods load 5000
 msg-version save 2500
@@ -11,3 +19,10 @@ msg-version-integrity save 4000
 msg-version-integrity load 4000
 indexed-pods load 5000
 rtree-file save 10000000
+msg save 150
+recs load 13000000
+recs-raw load 31000000
+pods-big-endian save 20000000
+hash-map load 1500000
+raw-pointers save 42000000
+recs-file save 20000000

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <algorithm>
 
+#include "cista/huge_pages.h"
 #include "cista/verify.h"
 
 namespace cista {
@@ -15,6 +16,7 @@ struct buffer final {
   explicit buffer(std::size_t const size)
       : buf_(std::malloc(size)), size_(size), capacity_(size) {
     verify(buf_ != nullptr, "buffer initialization failed");
+    use_huge_pages(buf_, capacity_);
   }
 
   explicit buffer(char const* str) : buffer(std::strlen(str)) {
@@ -82,6 +84,7 @@ struct buffer final {
       verify(buf != nullptr, "buffer allocation failed");
       buf_ = buf;
       capacity_ = capacity;
+      use_huge_pages(buf_, capacity_);
     }
   }
 

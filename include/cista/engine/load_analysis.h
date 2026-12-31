@@ -243,45 +243,43 @@ consteval bool des_verbatim() {
   }
 }
 
+template <typename Ctx, typename T>
+inline constexpr auto load_node_v =
+    make_node(^^is_known_deserialize_v, ^^Ctx, ^^T);
+
+template <typename Ctx, typename T>
+inline constexpr auto load_facts_v = find_facts(^^load_node_v, ^^Ctx, ^^T);
+
+// True if no function of the user takes part in loading a T.
+template <typename Ctx, typename T>
+inline constexpr bool loaded_by_cista_v = !load_facts_v<Ctx, T>.unknown_;
+
+// True if loading a T can write to the buffer: to convert a number or a raw
+// pointer, or in a function of the user.
+template <typename Ctx, typename T>
+inline constexpr bool may_write_v =
+    endian_conversion_necessary<Ctx::MODE>() || load_facts_v<Ctx, T>.unknown_ ||
+    load_facts_v<Ctx, T>.raw_pointer_ || load_facts_v<Ctx, T>.raw_block_;
+
 // ---- Can the first pass change what it has already checked?
 //
 // It writes numbers (converted endianness) and raw pointers where it finds
 // them. In a valid buffer every byte belongs to one object. In a crafted one, a
 // container can point to memory that another object uses, too: then these
 // writes change that object after its own checks. Only a second pass finds
-// that. Until then, nothing may rely on an earlier check except for the code
-// that directly follows it, and cista_is_consistent() is not called.
-consteval bool conversions_may_overwrite(std::meta::info const is_known,
-                                         std::meta::info const ctx,
-                                         std::meta::info const t,
-                                         bool const converts_numbers) {
-  auto const reaches = [&](auto const matches) {
-    return !type_search{is_known, ctx, matches}.find(t).empty();
-  };
-  constexpr auto const writes_raw_pointer = [](node_kind const k,
-                                               std::meta::info const x) {
-    return is_unknown(k) || std::meta::is_pointer_type(x) ||
-           (k == node_kind::nested && meta_bool(^^has_raw_block_pointer_v, x));
-  };
-  constexpr auto const needs_final_state = [](node_kind const k,
-                                              std::meta::info const x) {
-    return is_unknown(k) || (k == node_kind::nested &&
-                             (meta_bool(^^points_to_block_v, x) ||
-                              meta_bool(^^has_consistency_check_v, x)));
-  };
-  return (converts_numbers || reaches(writes_raw_pointer)) &&
-         reaches(needs_final_state);
-}
-
+// that, or an ordered_context, which makes sure that no two objects share
+// memory. Until then, nothing may rely on an earlier check except for the code
+// that directly follows it, and an object that is not consistent is no error.
 template <typename Ctx, typename T>
 inline constexpr bool conversions_may_overwrite_v =
-    conversions_may_overwrite(^^is_known_deserialize_v, ^^Ctx, ^^T,
-                              endian_conversion_necessary<Ctx::MODE>());
+    may_write_v<Ctx, T> &&
+    (load_facts_v<Ctx, T>.unknown_ || load_facts_v<Ctx, T>.block_ ||
+     load_facts_v<Ctx, T>.consistency_check_);
 
 // True if the check_ptr of T and Cista's check_state for T cover everything
 // that T's recurse visits: members and elements lie in checked memory then,
-// and need no bounds and alignment check of their own. A cista_members()
-// function and user overloads could point anywhere.
+// and need no bounds and alignment check of their own. User overloads and a
+// cista_members() function of the user could point anywhere.
 template <typename Ctx, typename T>
 consteval bool des_children_checked() {
 #if defined(CISTA_NO_CHECK_ELISION)
@@ -289,7 +287,7 @@ consteval bool des_children_checked() {
 #else
   if constexpr (std::is_array_v<T>) {
     return true;
-  } else if constexpr (has_cista_members_v<T>) {
+  } else if constexpr (has_cista_members_v<T> && !is_from_cista(^^T)) {
     return false;
   } else {
     return checks_children_v<Ctx, T>;
@@ -314,16 +312,46 @@ inline constexpr bool converts_own_fields_v =
 
 // The second pass finds objects that the first pass has changed after their
 // checks, and with DEEP_CHECK it follows non-owning pointers. It has nothing to
-// do if
-// neither is possible and no user overload could do something else.
+// do if neither is possible and no user overload could do something else.
 template <typename Ctx, typename T>
 inline constexpr bool needs_second_pass_v =
 #if defined(CISTA_NO_PTR_ELISION)
     true;
 #else
     (is_mode_enabled(Ctx::MODE, mode::DEEP_CHECK) &&
-     may_reach_raw_ptr(^^is_known_deserialize_v, ^^Ctx, ^^T)) ||
+     (load_facts_v<Ctx, T>.unknown_ || load_facts_v<Ctx, T>.pointer_)) ||
     conversions_may_overwrite_v<Ctx, T>;
+#endif
+
+// True if a predicting_context can take the place of Ctx, and there would be no
+// second pass with DeepCtx. Not if a function of the user takes part, and not
+// if loading writes to the buffer: then it could not start again.
+template <typename Ctx, typename DeepCtx, typename T>
+inline constexpr bool can_predict_v =
+#if defined(CISTA_NO_PREDICTION)
+    false;
+#else
+    is_mode_disabled(Ctx::MODE, mode::UNCHECKED) &&
+    sizeof(std::uintptr_t) == sizeof(std::uint64_t) && !may_write_v<Ctx, T> &&
+    (is_mode_disabled(Ctx::MODE, mode::DEEP_CHECK) ||
+     !needs_second_pass_v<DeepCtx, T>);
+#endif
+
+// True if an ordered_context can take the place of Ctx for the first pass, and
+// could make the second one, with DeepCtx, unnecessary. Not if a function of
+// the user takes part in either of them: it could access other objects, which
+// have not been converted yet. This includes cista_is_consistent(), and
+// cista_members(), which could return members of other objects.
+template <typename Ctx, typename DeepCtx, typename T>
+inline constexpr bool can_follow_order_v =
+#if defined(CISTA_NO_BLOCK_ORDER)
+    false;
+#else
+    is_mode_disabled(Ctx::MODE, mode::UNCHECKED | mode::DEEP_CHECK) &&
+    needs_second_pass_v<DeepCtx, T> &&
+    !(load_facts_v<Ctx, T>.unknown_ || load_facts_v<Ctx, T>.user_members_ ||
+      load_facts_v<DeepCtx, T>.unknown_ ||
+      load_facts_v<DeepCtx, T>.user_members_);
 #endif
 
 #else
@@ -351,6 +379,9 @@ inline constexpr bool converts_own_fields_v = picks_own_convert<Ctx, T>::value;
 
 template <typename Ctx, typename T>
 inline constexpr bool needs_second_pass_v = true;
+
+template <typename Ctx, typename DeepCtx, typename T>
+inline constexpr bool can_follow_order_v = false;
 
 #endif
 

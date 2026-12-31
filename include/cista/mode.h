@@ -34,6 +34,10 @@ constexpr mode operator&(mode const& a, mode const& b) noexcept {
               static_cast<std::underlying_type_t<mode>>(b)};
 }
 
+constexpr mode operator~(mode const& a) noexcept {
+  return mode{~static_cast<std::underlying_type_t<mode>>(a)};
+}
+
 constexpr bool is_mode_enabled(mode const in, mode const flag) noexcept {
   return (in & flag) == flag;
 }
