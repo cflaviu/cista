@@ -24,7 +24,7 @@ T* ptr_cast(raw::ptr<T> const p) noexcept {
 }
 
 template <typename T>
-T* ptr_cast(offset::ptr<T> const p) noexcept {
+T* ptr_cast(offset::ptr<T> const& p) noexcept {
   return p.get();
 }
 
