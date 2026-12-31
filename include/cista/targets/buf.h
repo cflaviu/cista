@@ -11,6 +11,7 @@
 #include "cista/attributes.h"
 #include "cista/checksum.h"
 #include "cista/force_inline.h"
+#include "cista/huge_pages.h"
 #include "cista/offset_t.h"
 #include "cista/serialized_size.h"
 #include "cista/unused_param.h"
@@ -107,6 +108,7 @@ struct buf {
       if (num_bytes > buf_.capacity() - buf_.size()) {
         buf_.reserve(std::max<std::size_t>(buf_.size() + num_bytes,
                                            2U * buf_.capacity()));
+        use_huge_pages(buf_.data(), buf_.capacity());
       }
     } else {
       CISTA_UNUSED_PARAM(num_bytes)
