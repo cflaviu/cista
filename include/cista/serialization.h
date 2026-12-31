@@ -1755,6 +1755,11 @@ struct deserialization_context {
     verify(val <= 1U, "valid bool");
   }
 
+  // For self_allocated_: nothing in a buffer owns memory outside of it.
+  CISTA_FORCE_INLINE void check_false(bool const& b, char const* msg) const {
+    require(*reinterpret_cast<std::uint8_t const*>(&b) == 0U, msg);
+  }
+
   CISTA_FORCE_INLINE void require(bool condition, char const* msg) const {
     if constexpr ((MODE & mode::UNCHECKED) == mode::UNCHECKED) {
       return;
@@ -2454,8 +2459,7 @@ CISTA_FORCE_INLINE
   auto const size = checked_multiplication(
       static_cast<std::size_t>(el->allocated_size_), sizeof(T));
   c.check_block(el->el_, size);
-  c.check_bool(el->self_allocated_);
-  c.require(!el->self_allocated_, "vec self-allocated");
+  c.check_false(el->self_allocated_, "vec self-allocated");
   c.require(el->allocated_size_ == el->used_size_, "vec size mismatch");
   c.require((el->size() == 0U) == (el->el_ == nullptr), "vec size=0 <=> ptr=0");
   return detail::overload_tag(el);
@@ -2502,8 +2506,7 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_cstring<Ptr>> check_state(
     auto const size = checked_addition(static_cast<std::size_t>(el->h_.size_),
                                        std::size_t{1U});
     c.check_block(el->h_.ptr_, size);
-    c.check_bool(el->h_.self_allocated_);
-    c.require(!el->h_.self_allocated_, "cstring self-allocated");
+    c.check_false(el->h_.self_allocated_, "cstring self-allocated");
   } else {
     c.require(el->size() <= generic_cstring<Ptr>::short_length_limit,
               "cstring short length");
@@ -2555,8 +2558,7 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_string<Ptr>> check_state(
         checked_multiplication(static_cast<std::size_t>(el->h_.size_),
                                sizeof(typename generic_string<Ptr>::CharT));
     c.check_block(el->h_.ptr_, size);
-    c.check_bool(el->h_.self_allocated_);
-    c.require(!el->h_.self_allocated_, "string self-allocated");
+    c.check_false(el->h_.self_allocated_, "string self-allocated");
     c.require((el->h_.size_ == 0) == (el->h_.ptr_ == nullptr),
               "str size=0 <=> ptr=0");
   }
@@ -2640,8 +2642,7 @@ template <typename Ctx, typename T, typename Ptr>
 CISTA_FORCE_INLINE detail::cista_overload<basic_unique_ptr<T, Ptr>> check_state(
     Ctx const& c, basic_unique_ptr<T, Ptr>* el) {
   c.check_block(el->el_, el->el_ == nullptr ? 0U : sizeof(T));
-  c.check_bool(el->self_allocated_);
-  c.require(!el->self_allocated_, "unique_ptr self-allocated");
+  c.check_false(el->self_allocated_, "unique_ptr self-allocated");
   return detail::overload_tag(el);
 }
 
@@ -2734,8 +2735,7 @@ CISTA_FORCE_INLINE
       (el->entries_ == nullptr) == (el->capacity_ == 0U && el->size_ == 0U),
       "hash storage: entries=null <=> size=capacity=0");
 
-  c.check_bool(el->self_allocated_);
-  c.require(!el->self_allocated_, "hash storage: self-allocated");
+  c.check_false(el->self_allocated_, "hash storage: self-allocated");
 
   using st_t = typename Type::size_type;
   auto total_empty = st_t{0U}, total_full = st_t{0U}, total_deleted = st_t{0U};

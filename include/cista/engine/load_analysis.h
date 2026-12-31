@@ -274,8 +274,8 @@ inline constexpr bool conversions_may_overwrite_v =
 
 // True if the check_ptr of T and Cista's check_state for T cover everything
 // that T's recurse visits: members and elements lie in checked memory then,
-// and need no bounds and alignment check of their own. A cista_members()
-// function and user overloads could point anywhere.
+// and need no bounds and alignment check of their own. User overloads and a
+// cista_members() function of the user could point anywhere.
 template <typename Ctx, typename T>
 consteval bool des_children_checked() {
 #if defined(CISTA_NO_CHECK_ELISION)
@@ -283,7 +283,7 @@ consteval bool des_children_checked() {
 #else
   if constexpr (std::is_array_v<T>) {
     return true;
-  } else if constexpr (has_cista_members_v<T>) {
+  } else if constexpr (has_cista_members_v<T> && !is_from_cista(^^T)) {
     return false;
   } else {
     return checks_children_v<Ctx, T>;
