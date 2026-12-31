@@ -1494,6 +1494,10 @@ void serialize(Target& t, T& value) {
 #endif
   auto c = serialization_context<Target, Mode, track_pointers>{t};
 
+  if constexpr (std::is_same_v<Target, file>) {
+    t.start_caching();
+  }
+
   if constexpr (is_mode_enabled(Mode, mode::_RUNTIME_VERSION) ||
                 is_mode_enabled(Mode, mode::WITH_STATIC_VERSION)) {
     static_assert(is_mode_enabled(Mode, mode::_RUNTIME_VERSION) ^
