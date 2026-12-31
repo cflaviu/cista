@@ -3,7 +3,12 @@
 #   - Saving an rtree clears deleted entries, so that they do not reach the
 #     buffer. master copies all nodes as they are, with one write.
 #   - Loading an rtree also checks that the tree is consistent.
+#   - Saving strings copies small pieces inline instead of calling memcpy: more
+#     instructions, but not more time. On some machines, master still executes
+#     more, because it fills 4.8 MB with zeros first. That counts as 4.8 million
+#     instructions or as 0.3 million, depending on the machine's memset.
 # workload operation max_instructions
 rtree load 1500000
 rtree save 40000000
 rtree-file save 3000000
+strings save 26000000
