@@ -12,6 +12,8 @@
 
 namespace cista {
 
+constexpr auto const kHugePageSize = std::size_t{2U} << 20U;
+
 // The first access to every page of new memory is a page fault. For pages of
 // 4 kB, this takes longer than to write to them. So large blocks ask for pages
 // of 2 MB: by default, most Linux distributions only use them on request. This
@@ -20,10 +22,11 @@ namespace cista {
 inline void use_huge_pages(void* ptr, std::size_t const size) noexcept {
 #if defined(__linux__) && !defined(CISTA_NO_HUGE_PAGES) && \
     defined(MADV_HUGEPAGE)
-  constexpr auto const kMinSize = std::size_t{4U} << 20U;
-  if (size >= kMinSize) {
+  auto const start = reinterpret_cast<std::uintptr_t>(ptr);
+  // There has to be space for a complete page, wherever the block starts.
+  if (size >= 2U * kHugePageSize ||
+      (size >= kHugePageSize && start % kHugePageSize == 0U)) {
     auto const page_size = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
-    auto const start = reinterpret_cast<std::uintptr_t>(ptr);
     auto const from = (start + page_size - 1U) & ~(page_size - 1U);
     auto const to = (start + size) & ~(page_size - 1U);
     ::madvise(reinterpret_cast<void*>(from), to - from, MADV_HUGEPAGE);

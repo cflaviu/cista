@@ -30,6 +30,7 @@
 #include "cista/engine/memory_target.h"
 #include "cista/engine/overload_tags.h"
 #include "cista/engine/padding.h"
+#include "cista/engine/pointer_table.h"
 #include "cista/engine/predict.h"
 #include "cista/engine/prefetch.h"
 #include "cista/engine/save_analysis.h"
@@ -57,11 +58,6 @@ namespace cista {
 // =============================================================================
 // SERIALIZE
 // -----------------------------------------------------------------------------
-struct pending_offset {
-  void const* origin_ptr_;
-  offset_t pos_;
-};
-
 struct vector_range {
   bool contains(void const* begin, void const* ptr) const noexcept {
     auto const ptr_int = reinterpret_cast<uintptr_t>(ptr);
@@ -110,17 +106,32 @@ struct protected_bytes {
 // What it takes to find the objects that pointers refer to.
 template <bool TrackPointers>
 struct pointer_tables {
+  // Objects that a pointer can refer to, and where they are saved.
+  pending_list objects_;
+
+  // Pointers that are resolved at the end.
+  //
+  // In a buffer, these are all pointers up to the first indexed vector. If an
+  // object is saved several times, the first one counts, so it makes no
+  // difference if a pointer waits. But one to an element of an indexed vector
+  // could find another object, which is saved later.
+  pending_list pending_;
+
+  // For pointers that do not wait. The first of them fills offsets_ with
+  // objects_, and it gets all further objects.
+  bool has_offsets_{false};
   cista::raw::hash_map<void const*, offset_t> offsets_;
   std::map<void const*, vector_range> vector_ranges_;
-  // Where objects that a pointer can refer to are written. They are only added
-  // to offsets_ if there are pointers to resolve.
-  std::vector<pending_offset> objects_;
-  std::vector<pending_offset> pending_;
-  bool has_pointers_{false};
 };
 
 template <>
 struct pointer_tables<false> {};
+
+// True if it does not matter in which order a target gets its bytes.
+template <typename Target>
+struct is_buffer : is_memory_target<Target> {};
+template <typename Buf>
+struct is_buffer<buf<Buf>> : std::true_type {};
 
 }  // namespace detail
 
@@ -171,11 +182,17 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
       write(pos, convert_endian<MODE>(NULLPTR_OFFSET));
       return true;
     }
-    if (!this->has_pointers_) {
-      this->has_pointers_ = true;
-      for (auto const& o : this->objects_) {
-        this->offsets_.emplace(o.origin_ptr_, o.pos_);
+    if constexpr (detail::is_buffer<Target>::value) {
+      if (add_pending && this->vector_ranges_.empty()) {
+        this->pending_.emplace_back(ptr_cast(ptr), pos);
+        return true;
       }
+    }
+    if (!this->has_offsets_) {
+      this->has_offsets_ = true;
+      this->objects_.for_each([&](pending_offset const& o) {
+        this->offsets_.emplace(o.origin_ptr_, o.pos_);
+      });
     }
     if (auto const it = this->offsets_.find(ptr_cast(ptr));
         it != end(this->offsets_)) {
@@ -187,17 +204,47 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
       return true;
     }
     if (add_pending) {
-      this->pending_.emplace_back(pending_offset{ptr_cast(ptr), pos});
+      this->pending_.emplace_back(ptr_cast(ptr), pos);
       return true;
     }
     return false;
   }
 
+  // After everything has been saved.
+  void resolve_pending_pointers() {
+    if constexpr (detail::is_buffer<Target>::value) {
+      CISTA_INDETERMINATE auto const table =
+          detail::pointer_table{this->objects_};
+      // From here on, offsets_ is only for what the table does not have.
+      this->has_offsets_ = true;
+      this->pending_.for_each(
+          [&](pending_offset const& p) {
+            if (auto const* const o = table.find(p.origin_ptr_); o != nullptr) {
+              write(p.pos_, convert_endian<MODE>(o->pos_ - p.pos_));
+            } else {
+              resolve_at_end(p);
+            }
+          },
+          [&](pending_offset const& p) { table.prefetch(p.origin_ptr_); });
+    } else {
+      this->pending_.for_each(
+          [&](pending_offset const& p) { resolve_at_end(p); });
+    }
+  }
+
+  void resolve_at_end(pending_offset const& p) {
+    if (!resolve_pointer(p.origin_ptr_, p.pos_, false)) {
+      write(p.pos_, convert_endian<MODE>(NULLPTR_OFFSET));
+      printf("warning: dangling pointer at %" PRI_O " (origin=%p)\n", p.pos_,
+             p.origin_ptr_);
+    }
+  }
+
   CISTA_FORCE_INLINE void add_object(void const* ptr, offset_t const pos) {
-    if (this->has_pointers_) {
+    if (this->has_offsets_) {
       this->offsets_.emplace(ptr, pos);
     } else {
-      this->objects_.emplace_back(pending_offset{ptr, pos});
+      this->objects_.emplace_back(ptr, pos);
     }
   }
 
@@ -1516,7 +1563,8 @@ namespace detail {
 
 template <mode Mode, bool TrackPointers, typename Target, typename T>
 void serialize_root(Target& t, T& value) {
-  auto c = serialization_context<Target, Mode, TrackPointers>{t};
+  CISTA_INDETERMINATE auto c =
+      serialization_context<Target, Mode, TrackPointers>{t};
 
   if constexpr (std::is_same_v<Target, file>) {
     t.start_caching();
@@ -1566,12 +1614,8 @@ void serialize_root(Target& t, T& value) {
                     std::alignment_of_v<decay_t<decltype(value)>>));
 
   if constexpr (TrackPointers) {
-    for (auto& p : c.pending_) {
-      if (!c.resolve_pointer(p.origin_ptr_, p.pos_, false)) {
-        c.write(p.pos_, convert_endian<Mode>(NULLPTR_OFFSET));
-        printf("warning: dangling pointer at %" PRI_O " (origin=%p)\n", p.pos_,
-               p.origin_ptr_);
-      }
+    if (!c.pending_.empty()) {
+      c.resolve_pending_pointers();
     }
   }
 
