@@ -23,6 +23,7 @@
 #include "cista/containers.h"
 #include "cista/decay.h"
 #include "cista/endian/conversion.h"
+#include "cista/engine/byte_order.h"
 #include "cista/engine/byte_range.h"
 #include "cista/engine/container_model.h"
 #include "cista/engine/ctrl_bytes.h"
@@ -143,6 +144,10 @@ template <typename Target, mode Mode, bool TrackPointers = true>
 struct serialization_context : detail::pointer_tables<TrackPointers> {
   static constexpr auto const MODE = Mode;
   static constexpr auto const TRACK_POINTERS = TrackPointers;
+
+  using in_native_order =
+      serialization_context<Target, Mode & ~mode::SERIALIZE_BIG_ENDIAN,
+                            TrackPointers>;
 
   explicit serialization_context(Target& t) : t_{t} {}
 
@@ -827,8 +832,16 @@ void serialize_elements(Ctx& c, T const* el, std::size_t const size,
 // the other. So an element is still in the L1 cache when its offsets are set.
 // The size of the copy is a constant, which needs no call of memcpy().
 template <typename Ctx, typename T>
-void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t const size,
-                                 offset_t const pos) {
+void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t size,
+                                 offset_t pos) {
+#if CISTA_HAS_REFLECTION
+  if constexpr (ser_only_reorders<Ctx, T>()) {
+    auto const n = convert_byte_order(c.t_.addr(pos), el, size);
+    el += n;
+    size -= n;
+    pos += static_cast<offset_t>(n * serialized_size<T>());
+  }
+#endif
   if constexpr (std::is_arithmetic_v<T> && has_byte_order_v<T>) {
     write_converted(c, pos, el, size);
   } else {
@@ -1694,6 +1707,9 @@ template <mode Mode>
 struct deserialization_context {
   static constexpr auto const MODE = Mode;
 
+  using in_native_order =
+      deserialization_context<Mode & ~mode::SERIALIZE_BIG_ENDIAN>;
+
   deserialization_context(std::uint8_t const* from, std::uint8_t const* to)
       : from_{reinterpret_cast<intptr_t>(from)},
         to_{reinterpret_cast<intptr_t>(to)},
@@ -2367,6 +2383,12 @@ CISTA_FORCE_INLINE void detail::deserialize_children(Ctx const& c, T* el) {
     detail::check_members<Ctx, Type>();
     detail::check_loaded_bases<Ctx, Type>();
     detail::deserialize_members(c, el);
+  } else if constexpr (detail::reorders_elements_v<Ctx, Type> &&
+                       !detail::has_user_load_hooks_v<Ctx, Type>) {
+    auto* const elements = ptr_cast(el->el_);
+    auto const n = static_cast<std::size_t>(el->used_size_);
+    auto const n_done = detail::convert_byte_order(elements, elements, n);
+    detail::deserialize_elements(c, elements + n_done, n - n_done);
 #endif
   } else {
     // With a user overload for Type, nobody has checked the children yet:

@@ -250,6 +250,10 @@ inline constexpr auto load_node_v =
 template <typename Ctx, typename T>
 inline constexpr auto load_facts_v = find_facts(^^load_node_v, ^^Ctx, ^^T);
 
+// True if no function of the user takes part in loading a T.
+template <typename Ctx, typename T>
+inline constexpr bool loaded_by_cista_v = !load_facts_v<Ctx, T>.unknown_;
+
 // True if loading a T can write to the buffer: to convert a number or a raw
 // pointer, or in a function of the user.
 template <typename Ctx, typename T>

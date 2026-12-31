@@ -78,6 +78,9 @@
 #if !defined(CISTA_NO_PREDICTION)
 #define CISTA_NO_PREDICTION
 #endif
+#if !defined(CISTA_NO_BYTE_PERMUTATION)
+#define CISTA_NO_BYTE_PERMUTATION
+#endif
 #endif
 
 // The backend that reads plain aggregates.
