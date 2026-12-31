@@ -455,8 +455,7 @@ struct basic_vector {
     }
 
     auto free_me = el_;
-    el_ = mem_buf;
-    mem.release();
+    el_ = static_cast<T*>(mem.release());
     if (self_allocated_) {
       std::free(free_me);  // NOLINT
     }
