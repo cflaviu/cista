@@ -104,6 +104,21 @@ struct protected_bytes {
   protected_bytes const* next_;
 };
 
+// What it takes to find the objects that pointers refer to.
+template <bool TrackPointers>
+struct pointer_tables {
+  cista::raw::hash_map<void const*, offset_t> offsets_;
+  std::map<void const*, vector_range> vector_ranges_;
+  // Where objects that a pointer can refer to are written. They are only added
+  // to offsets_ if there are pointers to resolve.
+  std::vector<pending_offset> objects_;
+  std::vector<pending_offset> pending_;
+  bool has_pointers_{false};
+};
+
+template <>
+struct pointer_tables<false> {};
+
 }  // namespace detail
 
 // TrackPointers: record where objects were written, so that non-owning
@@ -111,7 +126,7 @@ struct protected_bytes {
 // serialize() turns it off when the reflection engine proves that no such
 // pointer is reachable from the root type.
 template <typename Target, mode Mode, bool TrackPointers = true>
-struct serialization_context {
+struct serialization_context : detail::pointer_tables<TrackPointers> {
   static constexpr auto const MODE = Mode;
   static constexpr auto const TRACK_POINTERS = TrackPointers;
 
@@ -153,13 +168,14 @@ struct serialization_context {
       write(pos, convert_endian<MODE>(NULLPTR_OFFSET));
       return true;
     }
-    if (!has_pointers_) {
-      has_pointers_ = true;
-      for (auto const& o : objects_) {
-        offsets_.emplace(o.origin_ptr_, o.pos_);
+    if (!this->has_pointers_) {
+      this->has_pointers_ = true;
+      for (auto const& o : this->objects_) {
+        this->offsets_.emplace(o.origin_ptr_, o.pos_);
       }
     }
-    if (auto const it = offsets_.find(ptr_cast(ptr)); it != end(offsets_)) {
+    if (auto const it = this->offsets_.find(ptr_cast(ptr));
+        it != end(this->offsets_)) {
       write(pos, convert_endian<MODE>(it->second - pos));
       return true;
     }
@@ -168,27 +184,27 @@ struct serialization_context {
       return true;
     }
     if (add_pending) {
-      pending_.emplace_back(pending_offset{ptr_cast(ptr), pos});
+      this->pending_.emplace_back(pending_offset{ptr_cast(ptr), pos});
       return true;
     }
     return false;
   }
 
   CISTA_FORCE_INLINE void add_object(void const* ptr, offset_t const pos) {
-    if (has_pointers_) {
-      offsets_.emplace(ptr, pos);
+    if (this->has_pointers_) {
+      this->offsets_.emplace(ptr, pos);
     } else {
-      objects_.emplace_back(pending_offset{ptr, pos});
+      this->objects_.emplace_back(pending_offset{ptr, pos});
     }
   }
 
   template <typename Ptr>
   std::optional<offset_t> resolve_vector_range_ptr(Ptr ptr) {
-    if (vector_ranges_.empty()) {
+    if (this->vector_ranges_.empty()) {
       return std::nullopt;
     }
-    auto const vec_it = vector_ranges_.upper_bound(ptr);
-    if (vec_it == begin(vector_ranges_)) {
+    auto const vec_it = this->vector_ranges_.upper_bound(ptr);
+    if (vec_it == begin(this->vector_ranges_)) {
       return std::nullopt;
     }
     auto const pred = std::prev(vec_it);
@@ -201,14 +217,7 @@ struct serialization_context {
     return t_.checksum(from);
   }
 
-  cista::raw::hash_map<void const*, offset_t> offsets_;
-  std::map<void const*, vector_range> vector_ranges_;
-  // Where objects that a pointer can refer to are written. They are only added
-  // to offsets_ if there are pointers to resolve.
-  std::vector<pending_offset> objects_;
-  std::vector<pending_offset> pending_;
   detail::protected_bytes const* protected_{nullptr};
-  bool has_pointers_{false};
   Target& t_;
 };
 
@@ -1529,11 +1538,13 @@ void serialize(Target& t, T& value) {
             c.write(&value, serialized_size<T>(),
                     std::alignment_of_v<decay_t<decltype(value)>>));
 
-  for (auto& p : c.pending_) {
-    if (!c.resolve_pointer(p.origin_ptr_, p.pos_, false)) {
-      c.write(p.pos_, convert_endian<Mode>(NULLPTR_OFFSET));
-      printf("warning: dangling pointer at %" PRI_O " (origin=%p)\n", p.pos_,
-             p.origin_ptr_);
+  if constexpr (track_pointers) {
+    for (auto& p : c.pending_) {
+      if (!c.resolve_pointer(p.origin_ptr_, p.pos_, false)) {
+        c.write(p.pos_, convert_endian<Mode>(NULLPTR_OFFSET));
+        printf("warning: dangling pointer at %" PRI_O " (origin=%p)\n", p.pos_,
+               p.origin_ptr_);
+      }
     }
   }
 
