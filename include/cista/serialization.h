@@ -714,23 +714,17 @@ struct saved_as_clean_copy<
     Mode, T, std::void_t<decltype(T::template saved_as_clean_copy<Mode>())>>
     : std::bool_constant<T::template saved_as_clean_copy<Mode>()> {};
 
-template <typename Target, typename = void>
-struct can_reserve : std::false_type {};
+template <typename Target>
+struct is_buf : std::false_type {};
+
 template <typename Buf>
-struct can_reserve<buf<Buf>, std::void_t<decltype(std::declval<Buf&>().reserve(
-                                 std::declval<Buf&>().capacity()))>>
-    : std::true_type {};
+struct is_buf<buf<Buf>> : std::true_type {};
 
 // Appends clean copies of the elements, in blocks. Returns where they start.
 template <typename Ctx, typename T>
 offset_t write_clean_copies(Ctx& c, T const* el, std::size_t const size) {
-  if constexpr (can_reserve<decay_t<decltype(c.t_)>>::value) {
-    // Grow at most once, and geometrically, like one large write.
-    auto& b = c.t_.buf_;
-    auto const needed = b.size() + alignof(T) + size * sizeof(T);
-    if (needed > b.capacity()) {
-      b.reserve(std::max(needed, 2U * b.capacity()));
-    }
+  if constexpr (is_buf<decay_t<decltype(c.t_)>>::value) {
+    c.t_.make_room(alignof(T) + size * sizeof(T));
   }
   constexpr auto const block =
       std::max(std::size_t{1U}, (std::size_t{1U} << 20U) / sizeof(T));
@@ -883,12 +877,6 @@ struct string_header {
   std::uint32_t size_;
   offset_t ptr_;
 };
-
-template <typename Target>
-struct is_buf : std::false_type {};
-
-template <typename Buf>
-struct is_buf<buf<Buf>> : std::true_type {};
 
 template <typename Ctx, typename Header>
 CISTA_FORCE_INLINE void write_header(Ctx& c, offset_t const pos,

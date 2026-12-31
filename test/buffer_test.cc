@@ -1,15 +1,19 @@
 #include "doctest.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifdef SINGLE_HEADER
 #include "cista.h"
 #else
 #include "cista/buffer.h"
 #include "cista/containers.h"
+#include "cista/mmap.h"
 #include "cista/serialization.h"
 #endif
 
@@ -82,4 +86,28 @@ TEST_CASE("buffer: serialize different values into the same buffer") {
       CHECK((*loaded)[i].name_ == e[i].name_);
     }
   }
+}
+
+// More than 1 MB is copied in parts of that size.
+TEST_CASE("buffer: write large blocks") {
+  constexpr auto const PART = std::size_t{1U} << 20U;
+  constexpr auto const FILENAME = "buffer_large_blocks.bin";
+
+  auto block = std::vector<std::uint32_t>(PART);
+  std::iota(begin(block), end(block), 0U);
+
+  auto const check = [&](auto target) {
+    for (auto const size : {PART - 4U, PART, PART + 4U, 3U * PART + 4U}) {
+      target.write("x", 1U);
+      auto const start = target.write(block.data(), size, 4U);
+      CHECK(start % 4 == 0);
+      CHECK(target.size() == static_cast<std::size_t>(start) + size);
+      CHECK(std::memcmp(target.addr(start), block.data(), size) == 0);
+    }
+  };
+  check(cista::buf{});
+  check(cista::buf<cista::buffer>{});
+  check(cista::buf<cista::mmap>{cista::mmap{FILENAME}});
+
+  CHECK(std::remove(FILENAME) == 0);
 }
