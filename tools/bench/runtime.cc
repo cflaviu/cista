@@ -11,6 +11,9 @@
 // - bytes and fnv identify the output. Every backend must print the same
 //   values, so this also checks wire compatibility.
 //
+// "save" writes to a buffer that is used again, so it has enough memory. The
+// workloads "...-new-buffer" start with an empty one, "...-file" write a file.
+//
 // Build: target cista-bench-runtime (CMake), once per backend.
 // Usage: cista-bench-runtime [--runs N] [--scale S] [--filter substring]
 
@@ -159,16 +162,20 @@ struct inner {
 
 // Workload types have no implicit padding, so that the output hash is the
 // same in every build (padding bytes are not deterministic).
-struct rec {
+template <typename String, typename Tags>
+struct basic_rec {
   std::uint64_t id;
   std::uint32_t kind;
   std::uint32_t flags;
-  data::string name;
-  data::vector<std::uint32_t> tags;
+  String name;
+  Tags tags;
   double score;
   inner pos;
   data::array<inner, 2> box;
 };
+using rec = basic_rec<data::string, data::vector<std::uint32_t>>;
+using raw_rec =
+    basic_rec<cista::raw::string, cista::raw::vector<std::uint32_t>>;
 
 struct leaf {
   std::uint64_t a, b;
@@ -243,61 +250,92 @@ void clear_unused_entries(tree& t) {
   }
 }
 
+using bytes = std::vector<std::uint8_t>;
+
 struct workload {
   std::string name_;
   std::function<void()> build_;  // build input data (not measured)
-  std::function<std::vector<std::uint8_t>()> save_;
-  std::function<void(std::vector<std::uint8_t>&)> load_;
+  std::function<void()> save_;
+  std::function<bytes()> saved_;  // what save_ has written (not measured)
+  std::function<void(bytes&)> load_;
   bool small_;  // per-call cost: repeat many times
-  // If save_ does not return the bytes: gets them (not measured).
-  std::function<std::vector<std::uint8_t>()> read_back_{};
 };
 
+template <typename T>
+std::function<void()> builder(std::shared_ptr<T> const& value,
+                              std::function<void(T&)> init) {
+  return [value, init]() {
+    *value = T{};
+    init(*value);
+  };
+}
+
+// Saves to a buffer that is used again, so it already has enough memory.
 template <typename T, cista::mode Mode>
 workload make_workload(std::string name, std::function<void(T&)> init,
                        bool const small) {
   auto value = std::make_shared<T>();
-  auto out = std::make_shared<cista::buf<std::vector<std::uint8_t>>>();
+  auto out = std::make_shared<cista::buf<bytes>>();
   return workload{std::move(name),
-                  [value, init]() {
-                    *value = T{};
-                    init(*value);
-                  },
+                  builder(value, init),
                   [value, out]() {
                     out->reset();
                     cista::serialize<Mode>(*out, *value);
-                    return out->buf_;
                   },
-                  [](std::vector<std::uint8_t>& b) {
+                  [out]() { return out->buf_; },
+                  [](bytes& b) {
                     auto const* const p = cista::deserialize<T, Mode>(b);
                     do_not_optimize(p);
                   },
-                  small,
-                  {}};
+                  small};
 }
 
-// Saves to a file. Loading is not measured: it does not depend on the target.
+// The other targets. Loading is not measured: it does not depend on the target.
+template <typename T, cista::mode Mode>
+workload make_new_buffer_workload(std::string name,
+                                  std::function<void(T&)> init,
+                                  bool const small) {
+  auto value = std::make_shared<T>();
+  auto out = std::make_shared<bytes>();
+  return workload{std::move(name),
+                  builder(value, init),
+                  [value, out]() {
+                    *out = bytes{};  // frees the memory
+                    *out = cista::serialize<Mode>(*value);
+                  },
+                  [out]() { return *out; },
+                  {},
+                  small};
+}
+
 template <typename T, cista::mode Mode>
 workload make_file_workload(std::string name, std::function<void(T&)> init) {
   constexpr auto const path = "cista-bench-runtime.bin";
   auto value = std::make_shared<T>();
   return workload{std::move(name),
-                  [value, init]() {
-                    *value = T{};
-                    init(*value);
-                  },
+                  builder(value, init),
                   [value]() {
                     auto f = cista::file{path, "w+"};
                     cista::serialize<Mode>(f, *value);
-                    return std::vector<std::uint8_t>{};
                   },
-                  {},
-                  false,
                   []() {
                     auto const b = cista::file{path, "r"}.content();
                     std::remove(path);
-                    return std::vector<std::uint8_t>(b.begin(), b.end());
-                  }};
+                    return bytes(b.begin(), b.end());
+                  },
+                  {},
+                  false};
+}
+
+// The same order on every machine.
+template <typename T>
+void shuffle(T& v) {
+  auto x = std::uint64_t{42U};
+  for (auto n = v.size(); n > 1U; --n) {
+    x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+    auto const i = static_cast<std::uint32_t>((x >> 33U) % n);
+    std::swap(v[n - 1U], v[i]);
+  }
 }
 
 std::vector<workload> workloads(std::size_t const scale) {
@@ -327,8 +365,7 @@ std::vector<workload> workloads(std::size_t const scale) {
   w.push_back(make_workload<data::vector<pod>, mode::SERIALIZE_BIG_ENDIAN>(
       "pods-big-endian", pods, false));
 
-  auto const recs = [scale](data::vector<rec>& v) {
-    auto const n = 300'000U * scale / 10U;
+  auto const add_recs = [](auto& v, std::size_t const n) {
     for (auto i = 0U; i != n; ++i) {
       auto& r = v.emplace_back();
       r.id = i;
@@ -343,8 +380,22 @@ std::vector<workload> workloads(std::size_t const scale) {
       r.box[1] = inner{4U, 5U, 6.0};
     }
   };
+  auto const recs = [=](data::vector<rec>& v) {
+    add_recs(v, 300'000U * scale / 10U);
+  };
   w.push_back(
       make_workload<data::vector<rec>, mode::NONE>("recs", recs, false));
+  w.push_back(make_new_buffer_workload<data::vector<rec>, mode::NONE>(
+      "recs-new-buffer", recs, false));
+  w.push_back(make_file_workload<data::vector<rec>, mode::NONE>(
+      "recs-file",
+      [=](data::vector<rec>& v) { add_recs(v, 30'000U * scale / 10U); }));
+  w.push_back(make_workload<cista::raw::vector<raw_rec>, mode::NONE>(
+      "recs-raw",
+      [=](cista::raw::vector<raw_rec>& v) {
+        add_recs(v, 300'000U * scale / 10U);
+      },
+      false));
 
   auto const forest = [scale](data::vector<data::unique_ptr<leaf>>& v) {
     auto const n = 500'000U * scale / 10U;
@@ -366,6 +417,8 @@ std::vector<workload> workloads(std::size_t const scale) {
     x.pos = inner{7U, 8U, 9.5};
   };
   w.push_back(make_workload<msg, mode::NONE>("msg", m, true));
+  w.push_back(
+      make_new_buffer_workload<msg, mode::NONE>("msg-new-buffer", m, true));
   w.push_back(make_workload<msg, mode::WITH_VERSION>("msg-version", m, true));
   w.push_back(make_workload<msg, mode::WITH_VERSION | mode::WITH_INTEGRITY>(
       "msg-version-integrity", m, true));
@@ -379,6 +432,14 @@ std::vector<workload> workloads(std::size_t const scale) {
     }
   };
   w.push_back(make_workload<strings_only, mode::NONE>("strings", strs, false));
+  // The characters of neighboring strings are at random places in memory.
+  w.push_back(make_workload<strings_only, mode::NONE>(
+      "strings-shuffled",
+      [=](strings_only& s) {
+        strs(s);
+        shuffle(s.v);
+      },
+      false));
 
   auto const deep = [scale](deep1& d) {
     auto const n = 20'000U * scale / 10U;
@@ -533,15 +594,16 @@ int main(int argc, char** argv) {
 #endif
     auto const reps = w.small_ ? 100'000U : 1U;
 
-    // Save.
-    auto out = w.save_();
+    // Save. The first time does not count: a buffer that is used again gets its
+    // memory.
+    w.save_();
     auto best_save = std::numeric_limits<double>::max();
     auto save_instr = -1LL;
     for (auto r = 0U; r != runs; ++r) {
       counter.start();
       auto const t0 = std::chrono::steady_clock::now();
       for (auto k = 0U; k != reps; ++k) {
-        out = w.save_();
+        w.save_();
       }
       auto const t1 = std::chrono::steady_clock::now();
       auto const instr = counter.stop();
@@ -552,9 +614,7 @@ int main(int argc, char** argv) {
     }
     counter.dump(w.name_, "save", std::size_t{runs} * reps);
 
-    if (w.read_back_) {
-      out = w.read_back_();
-    }
+    auto const out = w.saved_();
     std::printf("%s save %.1f %lld %zu %016llx\n", w.name_.c_str(), best_save,
                 save_instr, out.size(),
                 static_cast<unsigned long long>(bench::fnv(out)));
@@ -566,8 +626,7 @@ int main(int argc, char** argv) {
     // Load: every run deserializes a fresh copy (loading converts in place).
     auto best_load = std::numeric_limits<double>::max();
     auto load_instr = -1LL;
-    auto copies =
-        std::vector<std::vector<std::uint8_t>>(reps == 1U ? 1U : 64U, out);
+    auto copies = std::vector<bench::bytes>(reps == 1U ? 1U : 64U, out);
     for (auto r = 0U; r != runs; ++r) {
       for (auto& c : copies) {
         c = out;
