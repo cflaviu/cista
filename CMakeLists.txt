@@ -322,7 +322,10 @@ cista_pin_standard(cista-bench-runtime 17)
 
 foreach(t cista-test cista-test-23 cista-test-26 cista-test-single-header cista-test-single-header-26)
   if (TARGET ${t})
-    target_compile_definitions(${t} PRIVATE CISTA_GOLDEN_DIR="${cista-golden-dir}")
+    target_compile_definitions(${t} PRIVATE CISTA_GOLDEN_DIR="${cista-golden-dir}"
+      # Forced inlining makes golden_test.cc need more than 8 GB in Debug
+      # builds. The Release builds test it.
+      $<$<CONFIG:Debug>:CISTA_NO_FORCE_INLINE>)
   endif()
 endforeach()
 
