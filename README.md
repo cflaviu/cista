@@ -1,26 +1,39 @@
-<p align="center"><img src="logo.svg"></p>
-
 <p align="center">
     <a href="https://isocpp.org/">
-        <img src="https://img.shields.io/badge/language-C%2B%2B17-blue.svg">
+        <img src="https://img.shields.io/badge/language-C%2B%2B17%20%7C%20C%2B%2B26-blue.svg">
     </a>
-    <a href="https://github.com/felixguendling/cista/actions?query=workflow%3A%22Linux+Build%22">
-        <img src="https://github.com/felixguendling/cista/workflows/Linux%20Build/badge.svg">
+    <a href="https://github.com/cflaviu/wirebuf/actions/workflows/linux.yml">
+        <img src="https://github.com/cflaviu/wirebuf/actions/workflows/linux.yml/badge.svg?branch=main">
     </a>
-    <a href="https://github.com/felixguendling/cista/actions?query=workflow%3A%22Windows+Build%22">
-        <img src="https://github.com/felixguendling/cista/workflows/Windows%20Build/badge.svg">
+    <a href="https://github.com/cflaviu/wirebuf/actions/workflows/windows.yml">
+        <img src="https://github.com/cflaviu/wirebuf/actions/workflows/windows.yml/badge.svg?branch=main">
+    </a>
+    <a href="https://github.com/cflaviu/wirebuf/actions/workflows/cpp26.yml">
+        <img src="https://github.com/cflaviu/wirebuf/actions/workflows/cpp26.yml/badge.svg?branch=main">
     </a>
     <a href="https://opensource.org/licenses/MIT" >
-        <img src="https://img.shields.io/github/license/felixguendling/cista">
+        <img src="https://img.shields.io/github/license/cflaviu/wirebuf">
     </a>
 </p>
 
-# Simple C++ Serialization & Reflection.
+# Wirebuf: Zero-Copy C++ Serialization & Reflection
 
-Cista++ is a simple, open source (MIT license) C++17 compatible way of (de-)serializing C++ data structures.
+**Wirebuf is a fork of [Cista++](https://github.com/felixguendling/cista) by Felix Gündling, with C++26 reflection support and performance improvements.**
+
+It is an open source (MIT license) library for high-performance serialization and deserialization of native C++ data structures, including containers, pointers and cyclic references. It works with C++17 and can use [static reflection](#c26-reflection) in C++26.
+
+What Wirebuf adds to Cista++:
+
+  - **C++26 reflection:** private members, base classes and bit-fields work with one annotation. Needs GCC 16 or newer.
+  - **Performance:** on average, saving is 1.5 times and loading 1.8 times as fast as in Cista++ with C++26 reflection, and 1.45 and 1.5 times with C++17 (GCC 16, `-O2`). Messages with a type hash gain the most. Without them, the averages are 1.12 and 1.3 times with reflection, and 1.08 and 1.05 times with C++17. A few cases are slower: see the [performance report](docs/cpp26-performance-report.md).
+
+What stays the same: the code still uses the names of Cista++, such as the namespace `cista`, the include path `cista/` and the `CISTA_` macros. The serialized format has not changed either.
+
+# Features
 
 *Single header - no dependencies. No macros. No source code generation.*
 
+  - Zero-copy loading: deserialized data is used directly in the buffer, without copying it.
   - Raw performance - use your native structs. Supports modification/resizing of deserialized data!
   - Supports complex and cyclic data structures including cyclic references, recursive data structures, etc.
   - Save 50% memory: serialize directly to the filesystem if needed, no intermediate buffer required.
@@ -35,7 +48,7 @@ The underlying reflection mechanism can be used in [other ways](https://cista.ro
 
 **Examples:**
 
-Download the [latest release](https://github.com/felixguendling/cista/releases/latest/download/cista.h) and try it out.
+Clone this repository, add its `include` directory to your include path and try it out.
 
 Simple example writing to a buffer:
 
@@ -144,21 +157,23 @@ auto e = cista::deserialize<entries, kMode>(buf.buf_);
 
 # C++26 Reflection
 
-Compiled as C++26 by GCC 16 or newer with `-freflection`, Cista reads types with
+Compiled as C++26 by GCC 16 or newer with `-freflection`, Wirebuf reads types with
 static reflection. The serialized format stays the same.
 
   - Faster than the C++17 build without reflection for types with pointers: up to 1.3 times when saving and 3.4 times when loading (GCC 16, `-O2`). See the [performance report](docs/cpp26-performance-report.md).
-  - Type hashes are constants: small messages with `WITH_VERSION` are saved and loaded more than 10 times as fast as before (also in C++17, with GCC 12 or newer).
+  - Type hashes are constants: small messages with `WITH_VERSION` are saved and loaded more than 10 times as fast as in Cista++ (also in C++17, with GCC 12 or newer).
   - One annotation for private members, base classes and bit-fields, instead of `cista_members()`.
   - Annotations to skip members and to reject invalid enum values.
   - Member names for printing, and a schema hash that notices renamed members.
 
 See [C++26 reflection engine](docs/cpp26-implementation.md) for how to use it and how it works.
-Upgrading? [Changes for existing code](docs/cpp26-implementation.md#8-changes-for-existing-code) also lists those that affect C++17 builds.
+Switching from Cista++? [Changes for existing code](docs/cpp26-implementation.md#8-changes-for-existing-code) also lists those that affect C++17 builds.
 
 # Benchmarks
 
+These are the published results of Cista++. They compare it with other libraries and were not measured with Wirebuf.
 Have a look at the [benchmark repository](https://github.com/felixguendling/cpp-serialization-benchmark) for more details.
+For Wirebuf compared with Cista++, see the [performance report](docs/cpp26-performance-report.md).
 
 | Library                                               | Serialize      | Deserialize     | Fast Deserialize |   Traverse | Deserialize & Traverse |      Size  |
 | :---                                                  |           ---: |            ---: |             ---: |       ---: |                   ---: |       ---: |
@@ -198,6 +213,13 @@ you should look for another solution:
   - [... many more](https://en.wikipedia.org/wiki/Comparison_of_data_serialization_formats)
 
 # Documentation
+
+For what Wirebuf adds:
+
+* [C++26 reflection engine](docs/cpp26-implementation.md)
+* [Performance report](docs/cpp26-performance-report.md)
+
+Everything else works as in Cista++, so its documentation applies:
 
 * [Installation and Usage](https://github.com/felixguendling/cista/wiki/Installation-and-Usage)
 * [Serialization Reference](https://github.com/felixguendling/cista/wiki/Serialization-Reference)
