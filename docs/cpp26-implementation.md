@@ -1101,6 +1101,10 @@ upstream's `b42da7b` merged:
 | Legacy, C++17, Clang 23 | `cista-test` | 523 of 523 |
 | Legacy, C++17, GCC 13, 32 bits ² | `cista-test` | 523 of 523 |
 | | `cista-test`, `CISTA_64BIT_OFFSET` | 475 of 475 |
+| Legacy, C++17, MSVC 19.52, 64 and 32 bits ³ | `cista-test` | 518 of 518 |
+| | `cista-test-single-header` | 516 of 516 |
+| Legacy, C++17, MSVC 19.52, 32 bits, `CISTA_64BIT_OFFSET` ³ | `cista-test` | 470 of 470 |
+| | `cista-test-single-header` | 468 of 468 |
 
 ¹ The other 10, the `graph` tests, compare with checksums of WYHASH. They fail in the
 same way on upstream's `master` with this setting. CI leaves them out of its run with
@@ -1109,6 +1113,8 @@ FNV1A. The tests do not compile with XXH3 there, nor here.
 ² Built with `-m32 -malign-double`, and run with QEMU. MSVC, which CI uses for 32 bits, aligns
 64-bit numbers like this.
 
+³ Run by CI on Windows, in Debug and Release.
+
 The totals differ because some tests exist only for certain backends.
 
 The tests write files with fixed names to the current directory. If several test
@@ -1116,8 +1122,8 @@ programs run at once, give each its own directory; otherwise the file tests can 
 
 ## 13. Known limits
 
-- **Compilers.** The C++26 backends support GCC only. This work has not been tested
-  with MSVC.
+- **Compilers.** The C++26 backends support GCC only. Clang and MSVC are tested with the
+  C++17 backend.
 - **Specializations of Cista's functions.** The engine does not see them. One that
   returns `generic_tag<T>` compiles and is left out without a diagnostic (section 8.2).
 - **Late `type_hash` overloads.** With GCC 12 or newer, an overload that is declared after
