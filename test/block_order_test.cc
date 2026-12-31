@@ -100,8 +100,9 @@ all<N> make_all() {
     x.variants_.back() = typename N::string{text};
     x.optionals_.emplace_back();
     x.optionals_.back() = typename N::string{text};
-    x.tuples_.emplace_back(cista::tuple<std::uint32_t, typename N::string>{
-        std::uint32_t{i}, typename N::string{text}});
+    x.tuples_.emplace_back();
+    cista::get<0>(x.tuples_.back()) = i;
+    cista::get<1>(x.tuples_.back()) = typename N::string{text};
   }
   x.last_ = typename N::string{"the end of the buffer"};
   return x;
