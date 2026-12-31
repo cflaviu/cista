@@ -3,6 +3,13 @@
 Run time, instruction counts and compile time of Cista with and without the work
 on the `reflection` branch. Measured on 2026-12-31, with commit `29383e9`.
 
+**Compared with** the `master` branch of [Cista++](https://github.com/felixguendling/cista):
+
+| | |
+|---|---|
+| Commit | [`b42da7b39f1a1afdaf2beb584691ec2d4a45b951`](https://github.com/felixguendling/cista/commit/b42da7b39f1a1afdaf2beb584691ec2d4a45b951) |
+| Commit time | 2026-12-30 20:52:22 UTC |
+
 **Newer results** are in the
 [implementation document, section 11](cpp26-implementation.md#11-performance). This report
 does not include what its sections 10.4 and 10.5 say about saving directly to memory,
@@ -291,9 +298,10 @@ show small differences better than wall time does.
 
 ## 5. Compared with the version before this work
 
-`4d94489` is the version of `master` that this work started from. Geometric mean
-of the speedup in wall time over it, at `-O2`, with the same workloads left out
-as in section 1:
+[`4d94489`](https://github.com/felixguendling/cista/commit/4d944895df53532dda89415d2ffbf3880001dad9) (2026-12-23 19:54:29 UTC)
+is the version of `master` that this work started from. Geometric mean of the
+speedup in wall time over it, at `-O2`, with the same workloads left out as in
+section 1:
 
 | Build | Save | Load |
 |---|---:|---:|
