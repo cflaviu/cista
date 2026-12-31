@@ -2,20 +2,46 @@
 
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "cista/attributes.h"
 #include "cista/checksum.h"
 #include "cista/force_inline.h"
 #include "cista/offset_t.h"
 #include "cista/serialized_size.h"
+#include "cista/unused_param.h"
 #include "cista/verify.h"
 
 namespace cista {
 
 using byte_buf = std::vector<std::uint8_t>;
+
+namespace detail {
+
+// Large blocks are copied in parts of this size. For more than some MB,
+// memcpy() of glibc bypasses the caches. On some CPUs, this takes up to three
+// times as long if the target is less than 700 bytes ahead of the source modulo
+// 4096. That is normal here: both are from malloc(), and there is something in
+// front of the data in the target. Much smaller parts have a similar problem:
+// memcpy() copies them with "rep movsb".
+inline constexpr auto const kMaxCopySize = std::size_t{1U} << 20U;
+
+inline void copy(std::uint8_t* to, void const* from, std::size_t size) {
+  auto const* bytes = static_cast<std::uint8_t const*>(from);
+  while (size > kMaxCopySize) {
+    std::memcpy(to, bytes, kMaxCopySize);
+    to += kMaxCopySize;
+    bytes += kMaxCopySize;
+    size -= kMaxCopySize;
+  }
+  std::memcpy(to, bytes, size);
+}
+
+}  // namespace detail
 
 template <typename Buf = byte_buf>
 struct buf {
@@ -54,17 +80,50 @@ struct buf {
       // for a few bytes.
       if (num_bytes >= kMinAppendSize &&
           static_cast<std::size_t>(start) >= buf_.size()) {
-        buf_.resize(static_cast<std::size_t>(start));
         auto const* const bytes = static_cast<std::uint8_t const*>(ptr);
-        buf_.insert(buf_.end(), bytes, bytes + num_bytes);
+        if (num_bytes > detail::kMaxCopySize) {
+          append_large_block(static_cast<std::size_t>(start), bytes, num_bytes);
+        } else {
+          buf_.resize(static_cast<std::size_t>(start));
+          buf_.insert(buf_.end(), bytes, bytes + num_bytes);
+        }
         return start;
       }
     }
 
     buf_.resize(static_cast<std::size_t>(start) + num_bytes);
-    std::memcpy(addr(start), ptr, num_bytes);
+    if constexpr (has_append_v) {
+      std::memcpy(addr(start), ptr, num_bytes);
+    } else {
+      detail::copy(addr(start), ptr, num_bytes);
+    }
 
     return start;
+  }
+
+  // Makes room for num_bytes more. The capacity grows geometrically.
+  void make_room(std::size_t const num_bytes) {
+    if constexpr (has_capacity_v) {
+      if (num_bytes > buf_.capacity() - buf_.size()) {
+        buf_.reserve(std::max<std::size_t>(buf_.size() + num_bytes,
+                                           2U * buf_.capacity()));
+      }
+    } else {
+      CISTA_UNUSED_PARAM(num_bytes)
+    }
+  }
+
+  CISTA_COLD void append_large_block(std::size_t const start,
+                                     std::uint8_t const* bytes,
+                                     std::size_t size) {
+    make_room(start - buf_.size() + size);
+    buf_.resize(start);
+    while (size != 0U) {
+      auto const n = std::min(size, detail::kMaxCopySize);
+      buf_.insert(buf_.end(), bytes, bytes + n);
+      bytes += n;
+      size -= n;
+    }
   }
 
   template <typename B, typename = void>
@@ -76,7 +135,16 @@ struct buf {
              std::declval<B&>().end(), std::declval<std::uint8_t const*>(),
              std::declval<std::uint8_t const*>()))>> : std::true_type {};
 
+  template <typename B, typename = void>
+  struct has_capacity : std::false_type {};
+
+  template <typename B>
+  struct has_capacity<B, std::void_t<decltype(std::declval<B&>().reserve(
+                             std::declval<B&>().capacity()))>>
+      : std::true_type {};
+
   static constexpr bool has_append_v = has_append<Buf>::value;
+  static constexpr bool has_capacity_v = has_capacity<Buf>::value;
   static constexpr auto const kMinAppendSize = std::size_t{256U};
 
   std::uint8_t& operator[](std::size_t const i) noexcept { return buf_[i]; }
