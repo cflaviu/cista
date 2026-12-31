@@ -421,6 +421,7 @@ struct graph_facts {
     block_ |= o.block_;
     raw_block_ |= o.raw_block_;
     consistency_check_ |= o.consistency_check_;
+    user_members_ |= o.user_members_;
     return *this;
   }
 
@@ -432,7 +433,22 @@ struct graph_facts {
   bool block_{false};  // a container that points to a block of memory ...
   bool raw_block_{false};  // ... with a raw pointer
   bool consistency_check_{false};
+  // A type of the user with cista_members() or cista_is_consistent().
+  bool user_members_{false};
 };
+
+// True if a type or its template belongs to Cista.
+consteval bool is_from_cista(std::meta::info const t) {
+  using namespace std::meta;
+  auto x = has_template_arguments(t) ? template_of(t) : t;
+  while (has_parent(x)) {
+    x = parent_of(x);
+    if (x == ^^::cista) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // What a type adds to the facts, without the types that it contains.
 struct graph_node {
@@ -457,6 +473,9 @@ consteval graph_node make_node(std::meta::info const is_known,
       f.raw_block_ = meta_bool(^^has_raw_block_pointer_v, t);
     }
     f.consistency_check_ = meta_bool(^^has_consistency_check_v, t);
+    f.user_members_ =
+        (f.consistency_check_ || meta_bool(^^has_cista_members_v, t)) &&
+        !is_from_cista(t);
   }
   return {f, kind == node_kind::nested};
 }
