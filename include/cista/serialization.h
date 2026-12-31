@@ -27,6 +27,7 @@
 #include "cista/engine/byte_range.h"
 #include "cista/engine/container_model.h"
 #include "cista/engine/load_analysis.h"
+#include "cista/engine/memory_target.h"
 #include "cista/engine/overload_tags.h"
 #include "cista/engine/padding.h"
 #include "cista/engine/save_analysis.h"
@@ -732,7 +733,9 @@ struct is_buf<buf<Buf>> : std::true_type {};
 // Appends clean copies of the elements, in blocks. Returns where they start.
 template <typename Ctx, typename T>
 offset_t write_clean_copies(Ctx& c, T const* el, std::size_t const size) {
-  if constexpr (is_buf<decay_t<decltype(c.t_)>>::value) {
+  if constexpr (saves_nothing_v<Ctx>) {
+    return c.write(el, size * sizeof(T), alignof(T));
+  } else if constexpr (is_buf<decay_t<decltype(c.t_)>>::value) {
     c.t_.make_room(alignof(T) + size * sizeof(T));
   }
   constexpr auto const block =
@@ -770,6 +773,24 @@ void serialize_elements(Ctx& c, T const* el, std::size_t const size,
   }
 }
 
+// Saving to memory: copies the elements to pos and serializes them, one after
+// the other. So an element is still in the L1 cache when its offsets are set.
+// The size of the copy is a constant, which needs no call of memcpy().
+template <typename Ctx, typename T>
+void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t const size,
+                                 offset_t const pos) {
+  if constexpr (std::is_arithmetic_v<T> && has_byte_order_v<T>) {
+    write_converted(c, pos, el, size);
+  } else {
+    for (auto i = std::size_t{0U}; i != size; ++i) {
+      auto const to = pos + static_cast<offset_t>(i * serialized_size<T>());
+      std::memcpy(c.t_.addr(to), static_cast<void const*>(el + i),
+                  serialized_size<T>());
+      serialize(c, el + i, to);
+    }
+  }
+}
+
 // Serializes elements that do not exist as T{}, where zeros have been written.
 template <typename T, typename Ctx>
 void serialize_empty_elements(Ctx& c, std::size_t const size,
@@ -802,7 +823,9 @@ CISTA_FORCE_INLINE detail::generic_tag<T> serialize(Ctx& c, T const* origin,
                   "as 0; mark the union member skip, or implement serialize() "
                   "for the union");
   } else if constexpr (is_pointer_v<Type>) {
-    c.resolve_pointer(*origin, pos);
+    if constexpr (!detail::saves_nothing_v<Ctx>) {
+      c.resolve_pointer(*origin, pos);
+    }
   } else if constexpr (is_indexed_v<Type>) {
     using Value = typename Type::value_type;
     if constexpr (Ctx::TRACK_POINTERS) {
@@ -854,7 +877,7 @@ namespace detail {
 // The memory layout of basic_vector and of a generic_string on the heap, with
 // the pointer already replaced by its offset.
 //
-// A file gets the whole header with one write. In a cista::buf, the members are
+// A file gets the whole header with one write. In memory, the members are
 // stored one by one, after one bounds check: GCC would assemble the header on
 // the stack, and the processor has to wait before it can read it back with
 // larger loads than it has been stored with.
@@ -890,7 +913,9 @@ struct string_header {
 template <typename Ctx, typename Header>
 CISTA_FORCE_INLINE void write_header(Ctx& c, offset_t const pos,
                                      Header const& header) {
-  if constexpr (is_buf<decay_t<decltype(c.t_)>>::value) {
+  if constexpr (saves_to_memory_v<Ctx>) {
+    header.store_to(c.t_.addr(pos));
+  } else if constexpr (is_buf<decay_t<decltype(c.t_)>>::value) {
     verify(c.t_.size() >= static_cast<std::size_t>(pos) + sizeof(Header),
            "out of bounds write");
     header.store_to(c.t_.addr(pos));
@@ -911,11 +936,16 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
   auto const size = serialized_size<T>() * origin->used_size_;
   constexpr auto const writes_clean_copies =
       detail::saved_as_clean_copy<Ctx::MODE, T>::value;
+  constexpr auto const copies_elements_later =
+      detail::saves_to_memory_v<Ctx> && !detail::ser_verbatim_v<Ctx, T> &&
+      !writes_clean_copies;
   auto start = NULLPTR_OFFSET;
   if (!origin->empty()) {
     auto const* const el = static_cast<T const*>(origin->el_);
     if constexpr (writes_clean_copies) {
       start = detail::write_clean_copies(c, el, origin->used_size_);
+    } else if constexpr (copies_elements_later) {
+      start = c.t_.allocate(size, std::alignment_of_v<T>);
     } else {
       start = c.write(el, size, std::alignment_of_v<T>);
     }
@@ -964,8 +994,15 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
   // Elements that are verbatim (for example integers that need no endian
   // conversion) were already copied in their complete serialized
   // representation by c.write above.
-  if constexpr (!detail::is_verbatim_integer_vector<Type, Ctx::MODE>::value &&
-                !detail::ser_verbatim_v<Ctx, T> && !writes_clean_copies) {
+  if constexpr (copies_elements_later) {
+    if (start != NULLPTR_OFFSET) {
+      detail::copy_and_serialize_elements(c, static_cast<T const*>(origin->el_),
+                                          origin->used_size_, start);
+    }
+  } else if constexpr (!detail::is_verbatim_integer_vector<Type,
+                                                           Ctx::MODE>::value &&
+                       !detail::ser_verbatim_v<Ctx, T> &&
+                       !writes_clean_copies) {
     if constexpr (std::is_arithmetic_v<T> && detail::has_byte_order_v<T>) {
       if (origin->el_ != nullptr) {
         detail::write_converted(c, start, static_cast<T const*>(origin->el_),
@@ -1472,23 +1509,11 @@ constexpr offset_t root_start(mode const m) noexcept {
   return (data_start(m) + kAlignment - 1) / kAlignment * kAlignment;
 }
 
-template <mode const Mode = mode::NONE, typename Target, typename T>
-void serialize(Target& t, T& value) {
-  // The walk asks for overloads with the tracking context: overloads for
-  // serialization_context<Target, Mode>& accept no other. A type that has one
-  // counts as unknown, which turns tracking on, so it is also called.
-  using tracking_context = serialization_context<Target, Mode, true>;
-  constexpr auto const track_pointers =
-      detail::may_reach_raw_ptr_v<tracking_context, decay_t<T>>;
-#if CISTA_HAS_REFLECTION
-  // Only then can there be a type without a serializer.
-  if constexpr (!detail::saved_by_cista_v<tracking_context, decay_t<T>>) {
-    constexpr auto const error =
-        detail::serializer_error_v<tracking_context, decay_t<T>>;
-    static_assert(error.empty(), error);
-  }
-#endif
-  auto c = serialization_context<Target, Mode, track_pointers>{t};
+namespace detail {
+
+template <mode Mode, bool TrackPointers, typename Target, typename T>
+void serialize_root(Target& t, T& value) {
+  auto c = serialization_context<Target, Mode, TrackPointers>{t};
 
   if constexpr (std::is_same_v<Target, file>) {
     t.start_caching();
@@ -1537,7 +1562,7 @@ void serialize(Target& t, T& value) {
             c.write(&value, serialized_size<T>(),
                     std::alignment_of_v<decay_t<decltype(value)>>));
 
-  if constexpr (track_pointers) {
+  if constexpr (TrackPointers) {
     for (auto& p : c.pending_) {
       if (!c.resolve_pointer(p.origin_ptr_, p.pos_, false)) {
         c.write(p.pos_, convert_endian<Mode>(NULLPTR_OFFSET));
@@ -1556,6 +1581,55 @@ void serialize(Target& t, T& value) {
 
   if constexpr (std::is_same_v<Target, file>) {
     t.flush();
+  }
+}
+
+#if CISTA_HAS_REFLECTION
+
+// Saves to the memory of the buffer, without its functions.
+template <mode Mode, bool TrackPointers, typename Buf, typename T>
+void serialize_to_memory(Buf& b, T& value) {
+  auto t = memory_target<Buf>{b};
+  if (t.capacity_ == 0U) {
+    // A new buffer: count the bytes first, and get memory only once.
+    auto size = size_target{
+        static_cast<std::size_t>(root_start<std::remove_cv_t<T>>(Mode))};
+    auto c = serialization_context<size_target, Mode, false>{size};
+    serialize(c, &value,
+              c.write(&value, serialized_size<T>(), std::alignment_of_v<T>));
+    t.reserve(size.max_size());
+  }
+  serialize_root<Mode, TrackPointers>(t, value);
+  t.finish();
+}
+
+#endif
+
+}  // namespace detail
+
+template <mode const Mode = mode::NONE, typename Target, typename T>
+void serialize(Target& t, T& value) {
+  // The walk asks for overloads with the tracking context: overloads for
+  // serialization_context<Target, Mode>& accept no other. A type that has one
+  // counts as unknown, which turns tracking on, so it is also called.
+  using tracking_context = serialization_context<Target, Mode, true>;
+  constexpr auto const track_pointers =
+      detail::may_reach_raw_ptr_v<tracking_context, decay_t<T>>;
+#if CISTA_HAS_REFLECTION
+  // Only then can there be a type without a serializer.
+  if constexpr (!detail::saved_by_cista_v<tracking_context, decay_t<T>>) {
+    constexpr auto const error =
+        detail::serializer_error_v<tracking_context, decay_t<T>>;
+    static_assert(error.empty(), error);
+  }
+#endif
+  if constexpr (detail::can_save_to_memory<tracking_context, Target,
+                                           decay_t<T>>()) {
+#if CISTA_HAS_REFLECTION
+    detail::serialize_to_memory<Mode, track_pointers>(t.buf_, value);
+#endif
+  } else {
+    detail::serialize_root<Mode, track_pointers>(t, value);
   }
 }
 
