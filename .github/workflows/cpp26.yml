@@ -6,9 +6,9 @@ name: C++26 Build (GCC 16)
 
 on:
   push:
-    branches: [ master ]
+    branches: [ main ]
   pull_request:
-    branches: [ master ]
+    branches: [ main ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -132,10 +132,10 @@ jobs:
 
       - name: Run-time benchmark
         run: |
-          # Baseline: the headers of master, built as C++17, on this machine
+          # Baseline: the headers of cista_master, built as C++17, on this machine
           # (instruction counts depend on the CPU and the C library).
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git fetch --depth=1 origin master
+          git fetch --depth=1 origin cista_master
           mkdir -p baseline && git archive FETCH_HEAD include | tar -x -C baseline
           # Same flags as the CMake Release build of the benchmark targets.
           g++ -std=c++17 -O3 -DNDEBUG -Ibaseline/include tools/bench/runtime.cc -o rt-baseline
