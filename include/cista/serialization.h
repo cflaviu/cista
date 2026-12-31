@@ -1737,6 +1737,19 @@ struct deserialization_context {
     }
   }
 
+  // Checks a memory block that an object owns, and claims it. el is a T* or an
+  // offset_ptr<T>.
+  template <typename Ptr>
+  CISTA_FORCE_INLINE void check_block(Ptr const& el,
+                                      std::size_t const size) const {
+    check_ptr(el, size);
+    claim(size);
+  }
+
+  // See ordered_context.
+  bool is_in_order() const { return false; }
+  void leave_order() const {}
+
   static CISTA_FORCE_INLINE void check_bool(bool const& b) {
     auto const val = *reinterpret_cast<std::uint8_t const*>(&b);
     verify(val <= 1U, "valid bool");
@@ -1790,6 +1803,57 @@ struct deep_check_context : public deserialization_context<Mode> {
   std::vector<typename parent::task> mutable ptrs_;
   std::set<std::pair<void const*, void const*>> mutable checked_;
 };
+
+namespace detail {
+
+// For a first pass that finds out if a second one is necessary.
+//
+// serialize() writes the memory blocks one after the other, and deserialize()
+// visits them in the same order. If every block starts behind all the others so
+// far, no two of them overlap. Then converting an object cannot change another
+// one that has already been checked.
+//
+// Only if no function of the user takes part: see can_follow_order_v.
+template <mode Mode>
+struct ordered_context : public deserialization_context<Mode> {
+  using parent = deserialization_context<Mode>;
+
+  // The blocks are behind the root object.
+  template <typename T>
+  ordered_context(std::uint8_t const* from, std::uint8_t const* to,
+                  T const* root)
+      : parent{from, to}, next_{reinterpret_cast<std::uintptr_t>(root + 1)} {}
+
+  template <typename Ptr>
+  CISTA_FORCE_INLINE void check_block(Ptr const& el,
+                                      std::size_t const size) const {
+    using T = std::remove_pointer_t<decltype(ptr_cast(el))>;
+    if (is_in_order_) {
+      // Unsigned: a pointer in a crafted buffer can have any value.
+      auto const pos = reinterpret_cast<std::uintptr_t>(ptr_cast(el));
+      auto const gap = pos - next_;
+      auto const room = static_cast<std::uintptr_t>(this->to_) - next_;
+      if (gap <= room && size <= room - gap &&
+          pos % std::alignment_of_v<T> == 0U) {
+        next_ = pos + size;
+        this->unclaimed_ -= size;
+        return;
+      }
+      if (el != nullptr || size != 0U) {
+        leave_order();
+      }
+    }
+    parent::check_block(el, size);
+  }
+
+  bool is_in_order() const { return is_in_order_; }
+  void leave_order() const { is_in_order_ = false; }
+
+  std::uintptr_t mutable next_;  // the end of the last block
+  bool mutable is_in_order_{true};
+};
+
+}  // namespace detail
 
 template <typename T, mode const Mode = mode::NONE>
 void check(std::uint8_t const* const from, std::uint8_t const* const to) {
@@ -2215,6 +2279,7 @@ CISTA_FORCE_INLINE void detail::deserialize_checked(Ctx const& c, T* el) {
                   !detail::skips_children<Ctx, Type>()) {
       // Deeply nested data must not use up the stack.
       if (c.depth_ == Ctx::kMaxDepth) {
+        c.leave_order();
         c.tasks_.push_back({[](void const* ctx, void* x) {
                               detail::deserialize_deferred(
                                   *static_cast<Ctx const*>(ctx),
@@ -2284,11 +2349,14 @@ CISTA_FORCE_INLINE void detail::deserialize_children(Ctx const& c, T* el) {
   }
 #endif
   // The members have to be converted first, and nothing may change them any
-  // more: after a first pass that writes, this has to wait for the second one.
+  // more: after a first pass that writes, this has to wait for the second one,
+  // unless the blocks are in order.
   if constexpr (detail::has_consistency_check_v<Type> &&
                 is_mode_disabled(Ctx::MODE, mode::UNCHECKED)) {
     if (is_mode_enabled(Ctx::MODE, mode::_PHASE_II) || !c.is_modified_) {
       c.require(el->cista_is_consistent(), "inconsistent container");
+    } else if (c.is_in_order() && !el->cista_is_consistent()) {
+      c.leave_order();  // The second pass decides.
     }
   }
 }
@@ -2385,8 +2453,7 @@ CISTA_FORCE_INLINE
                 basic_vector<T, Ptr, Indexed, TemplateSizeType>* el) {
   auto const size = checked_multiplication(
       static_cast<std::size_t>(el->allocated_size_), sizeof(T));
-  c.check_ptr(el->el_, size);
-  c.claim(size);
+  c.check_block(el->el_, size);
   c.check_bool(el->self_allocated_);
   c.require(!el->self_allocated_, "vec self-allocated");
   c.require(el->allocated_size_ == el->used_size_, "vec size mismatch");
@@ -2434,8 +2501,7 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_cstring<Ptr>> check_state(
     // The serializer writes the characters and a terminating zero.
     auto const size = checked_addition(static_cast<std::size_t>(el->h_.size_),
                                        std::size_t{1U});
-    c.check_ptr(el->h_.ptr_, size);
-    c.claim(size);
+    c.check_block(el->h_.ptr_, size);
     c.check_bool(el->h_.self_allocated_);
     c.require(!el->h_.self_allocated_, "cstring self-allocated");
   } else {
@@ -2488,8 +2554,7 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_string<Ptr>> check_state(
     auto const size =
         checked_multiplication(static_cast<std::size_t>(el->h_.size_),
                                sizeof(typename generic_string<Ptr>::CharT));
-    c.check_ptr(el->h_.ptr_, size);
-    c.claim(size);
+    c.check_block(el->h_.ptr_, size);
     c.check_bool(el->h_.self_allocated_);
     c.require(!el->h_.self_allocated_, "string self-allocated");
     c.require((el->h_.size_ == 0) == (el->h_.ptr_ == nullptr),
@@ -2574,10 +2639,9 @@ convert_endian_and_ptr(Ctx const& c, basic_unique_ptr<T, Ptr>* el) {
 template <typename Ctx, typename T, typename Ptr>
 CISTA_FORCE_INLINE detail::cista_overload<basic_unique_ptr<T, Ptr>> check_state(
     Ctx const& c, basic_unique_ptr<T, Ptr>* el) {
-  c.check_ptr(el->el_);
+  c.check_block(el->el_, el->el_ == nullptr ? 0U : sizeof(T));
   c.check_bool(el->self_allocated_);
   c.require(!el->self_allocated_, "unique_ptr self-allocated");
-  c.claim(el->el_ == nullptr ? 0U : sizeof(T));
   return detail::overload_tag(el);
 }
 
@@ -2652,9 +2716,14 @@ CISTA_FORCE_INLINE
   auto const ctrl_size =
       checked_addition(capacity, 1U, static_cast<std::size_t>(Type::WIDTH));
   auto const size = checked_addition(entries_size, ctrl_size);
-  c.check_ptr(el->entries_, size);
-  c.claim(size);
-  c.check_ptr(el->ctrl_, ctrl_size);
+  if (el->entries_ != nullptr) {
+    c.check_block(el->entries_, size);
+    c.check_ptr(el->ctrl_, ctrl_size);
+  } else {
+    // An empty table has a block for its control bytes.
+    c.check_block(el->ctrl_, ctrl_size);
+    c.claim(entries_size);
+  }
   c.require(
       el->entries_ == nullptr ||
           reinterpret_cast<std::uint8_t const*>(ptr_cast(el->ctrl_)) ==
@@ -2871,16 +2940,25 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
     check<T, Mode>(from, to);
     auto const el = reinterpret_cast<T*>(from + root_start<T>(Mode));
 
-    deserialization_context<Mode> c{from, to};
-    c.check_ptr(el);
-    detail::deserialize_all(c, el);
-
-    // Also without DEEP_CHECK if the first pass has converted something: that
-    // can change what it has already checked.
-    if constexpr (is_mode_enabled(Mode, mode::DEEP_CHECK) ||
-                  is_mode_disabled(Mode, mode::UNCHECKED)) {
-      using deep_context = deep_check_context<Mode | mode::_PHASE_II>;
-      if constexpr (detail::needs_second_pass_v<deep_context, decay_t<T>>) {
+    // Also without DEEP_CHECK, there is a second pass if the first one has
+    // converted something: that can change what it has already checked, unless
+    // the blocks are in order.
+    using deep_context = deep_check_context<Mode | mode::_PHASE_II>;
+    if constexpr (detail::can_follow_order_v<deserialization_context<Mode>,
+                                             deep_context, decay_t<T>>) {
+      detail::ordered_context<Mode> c{from, to, el};
+      detail::deserialize_all(c, el);
+      if (c.is_modified_ && !c.is_in_order()) {
+        deep_context c1{from, to};
+        detail::deserialize_all(c1, el);
+      }
+    } else {
+      deserialization_context<Mode> c{from, to};
+      c.check_ptr(el);
+      detail::deserialize_all(c, el);
+      if constexpr ((is_mode_enabled(Mode, mode::DEEP_CHECK) ||
+                     is_mode_disabled(Mode, mode::UNCHECKED)) &&
+                    detail::needs_second_pass_v<deep_context, decay_t<T>>) {
         if (is_mode_enabled(Mode, mode::DEEP_CHECK) || c.is_modified_) {
           deep_context c1{from, to};
           detail::deserialize_all(c1, el);

@@ -263,8 +263,9 @@ inline constexpr bool may_write_v =
 // them. In a valid buffer every byte belongs to one object. In a crafted one, a
 // container can point to memory that another object uses, too: then these
 // writes change that object after its own checks. Only a second pass finds
-// that. Until then, nothing may rely on an earlier check except for the code
-// that directly follows it, and cista_is_consistent() is not called.
+// that, or an ordered_context, which makes sure that no two objects share
+// memory. Until then, nothing may rely on an earlier check except for the code
+// that directly follows it, and an object that is not consistent is no error.
 template <typename Ctx, typename T>
 inline constexpr bool conversions_may_overwrite_v =
     may_write_v<Ctx, T> &&
@@ -318,6 +319,23 @@ inline constexpr bool needs_second_pass_v =
     conversions_may_overwrite_v<Ctx, T>;
 #endif
 
+// True if an ordered_context can take the place of Ctx for the first pass, and
+// could make the second one, with DeepCtx, unnecessary. Not if a function of
+// the user takes part in either of them: it could access other objects, which
+// have not been converted yet. This includes cista_is_consistent(), and
+// cista_members(), which could return members of other objects.
+template <typename Ctx, typename DeepCtx, typename T>
+inline constexpr bool can_follow_order_v =
+#if defined(CISTA_NO_BLOCK_ORDER)
+    false;
+#else
+    is_mode_disabled(Ctx::MODE, mode::UNCHECKED | mode::DEEP_CHECK) &&
+    needs_second_pass_v<DeepCtx, T> &&
+    !(load_facts_v<Ctx, T>.unknown_ || load_facts_v<Ctx, T>.user_members_ ||
+      load_facts_v<DeepCtx, T>.unknown_ ||
+      load_facts_v<DeepCtx, T>.user_members_);
+#endif
+
 #else
 
 template <typename Ctx, typename T>
@@ -343,6 +361,9 @@ inline constexpr bool converts_own_fields_v = picks_own_convert<Ctx, T>::value;
 
 template <typename Ctx, typename T>
 inline constexpr bool needs_second_pass_v = true;
+
+template <typename Ctx, typename DeepCtx, typename T>
+inline constexpr bool can_follow_order_v = false;
 
 #endif
 

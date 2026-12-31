@@ -72,6 +72,9 @@
 #if !defined(CISTA_NO_PREFETCH)
 #define CISTA_NO_PREFETCH
 #endif
+#if !defined(CISTA_NO_BLOCK_ORDER)
+#define CISTA_NO_BLOCK_ORDER
+#endif
 #endif
 
 // The backend that reads plain aggregates.
