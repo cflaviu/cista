@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -16,6 +17,22 @@ namespace cista {
 namespace detail {
 
 template <typename T>
+struct is_std_array : std::false_type {};
+
+template <typename T, std::size_t N>
+struct is_std_array<std::array<T, N>> : std::true_type {};
+
+#if CISTA_HAS_BINDING_PACKS
+template <typename T>
+constexpr auto count_bindings(T& t) {
+  auto& [... p] = t;
+  return std::integral_constant<std::size_t, sizeof...(p)>{};
+}
+#endif
+
+// arity() is the last resort: it tries every element of an array, also of a C
+// array that is a member. With a large array, this takes minutes and gigabytes.
+template <typename T>
 constexpr std::size_t count_visited_members() {
   if constexpr (!std::is_class_v<T> || !to_tuple_works_v<T>) {
     return 0U;
@@ -25,8 +42,14 @@ constexpr std::size_t count_visited_members() {
   } else if constexpr (reflect_members_v<T>) {
     return fields_v<T>.size();
 #endif
+  } else if constexpr (is_std_array<T>::value) {
+    return std::tuple_size_v<T>;
   } else {
+#if CISTA_HAS_BINDING_PACKS
+    return decltype(count_bindings(std::declval<T&>()))::value;
+#else
     return arity<T>();
+#endif
   }
 }
 
