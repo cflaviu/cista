@@ -5,7 +5,9 @@ Cista is a C++17 library. Compiled as C++26 by GCC 16 or newer with
 compile time. More types work without extra code, and the generated code leaves
 out work that the analyses prove unnecessary.
 
-*Baseline* means commit `4d94489`, the last one before this work.
+*Baseline* means the original `master` of Cista++, commit
+[`4d94489`](https://github.com/felixguendling/cista/commit/4d944895df53532dda89415d2ffbf3880001dad9)
+(2026-12-23 19:54:29 UTC), the last one before this work.
 
 **Using it:**
 [1 Overview](#1-overview) ·
@@ -36,9 +38,9 @@ this version. Both C++26 columns need GCC 16.
 | | Baseline | C++17 | C++26 | C++26 and `-freflection` |
 |---|---|---|---|---|
 | Wire format | reference | identical ¹ | identical ¹ | identical ¹ |
-| Save speed: mean, median ² | 1× | 3.9×, 2.7× | 3.8×, 2.7× | 7.1×, 5.3× |
-| Load speed: mean, median ² | 1× | 12×, 15× | 12×, 15× | 20×, 26× |
-| Compile time, 30 wide structs (section 11.2) | 26.7 s | 4.2 s | 4.2 s | 4.5 s |
+| Save speed: mean, median ² | 1× | 4.0×, 2.7× | 3.9×, 2.7× | 7.2×, 5.4× |
+| Load speed: mean, median ² | 1× | 12×, 15× | 12×, 16× | 20×, 27× |
+| Compile time, 30 wide structs (section 11.2) | 28.3 s | 4.5 s | 4.5 s | 4.9 s |
 | More than 128 members, empty bases, C-array members (section 3) | no | no | yes | yes |
 | Bases with data, private members | `cista_members()` | `cista_members()` | `cista_members()` | `cista_members()` or an annotation |
 | Skipped members, strict enums, schema hash | no | no | no | yes |
@@ -907,7 +909,7 @@ finds them gets its final size at once. And the next pointers are known, so thei
 in the table are loaded into the cache ahead.
 
 `CISTA_COLD` keeps the functions that only throw out of line. The functions that save and
-load a single value are forced inline (`CISTA_FORCE_INLINE`), as in upstream's `master`;
+load a single value are forced inline (`CISTA_FORCE_INLINE`), as in Cista++ `master`;
 `CISTA_NO_FORCE_INLINE` turns that off. In structs with more than 16 members, each type
 of member has one ordinary function instead: forced inlining would make them 2 to 4
 times as slow to compile. `buf::write` only appends without zero-filling from 256 bytes
@@ -915,72 +917,74 @@ on, because the call costs more than it saves for less.
 
 ## 11. Performance
 
-Measured on 2026-12-31 on an AMD Ryzen 7 7840HS with GCC 16.2, against the baseline
-in C++17, at `-O2`. The builds ran in turn, in 14 rounds of two runs each, and the
-best time counts. Saving goes to a buffer that is used again, except for the workloads
+Measured on 2027-01-01 at commit `d0a162d` on an AMD Ryzen 7 7840HS with GCC 16.2, against
+the baseline in C++17, at `-O2`. The builds ran in turn, in 9 rounds of two runs each, and
+the best time counts. Saving goes to a buffer that is used again, except for the workloads
 whose names end in `-new-buffer` and `-file`.
 
-Upstream's `master` has become much faster, too, since the baseline, partly because it
-has adopted optimizations of this work. The column "master" is its commit `b42da7b`,
-which is merged into this version.
+Cista++ `master` has become much faster, too, since the baseline, partly because it has
+adopted optimizations of this work. The column "Cista++ master" is this improved version,
+commit
+[`b42da7b`](https://github.com/felixguendling/cista/commit/b42da7b39f1a1afdaf2beb584691ec2d4a45b951)
+(2026-12-30 20:52:22 UTC), which is merged into this version.
 
-The [performance report](cpp26-performance-report.md) compares an earlier state of this
-work, without section 10.4, with the same commit of `master`. It has more details:
-instructions per workload, times at `-O3`, compile time at `-O0` and with Clang, and the
-method. Its times for saving include a copy of the output, so they cannot be compared
-with the ones below.
+The [performance report](cpp26-performance-report.md) is from the same measurements. It
+compares with the improved Cista++ `master` and has more details: instructions per
+workload, times at `-O3`, compile time at `-O0` and with Clang, and the method.
 
 ### 11.1 Run time
 
 Geometric mean and median of the speedup in wall time against the baseline, and the mean
-against `master`, in parentheses without the two `msg-version` workloads. The load columns
-leave out `pods` and `indexed-pods`, whose constant-time load would dominate them, and the
-save columns the two workloads that save to a file.
+against the improved Cista++ `master`, in parentheses without the two `msg-version`
+workloads. The load columns leave out `pods` and `indexed-pods`, whose constant-time load
+would dominate them, and the save columns the two workloads that save to a file.
 
-| Build | Save: mean, median | Load: mean, median | Save, against master | Load, against master |
+| Build | Save: mean, median | Load: mean, median | Save, against improved Cista++ master | Load, against improved Cista++ master |
 |---|---:|---:|---:|---:|
-| master, C++17 | 2.0×, 1.6× | 7.5×, 9.3× | 1× | 1× |
-| C++17 | 3.9×, 2.7× | 12×, 15× | 1.9× (1.5×) | 1.6× (1.2×) |
-| C++26, binding packs | 3.8×, 2.7× | 12×, 15× | 1.9× (1.5×) | 1.6× (1.2×) |
-| C++26, reflection engine | 7.1×, 5.3× | 20×, 26× | 3.5× (2.7×) | 2.6× (2.0×) |
+| Original Cista++ master (`4d94489`, the baseline), C++17 | 1.0×, 1.0× | 1.0×, 1.0× | 0.49× (0.46×) | 0.13× (0.10×) |
+| Improved Cista++ master (`b42da7b`), C++17 | 2.0×, 1.5× | 7.6×, 9.3× | 1.0× | 1.0× |
+| C++17 | 4.0×, 2.7× | 12×, 15× | 1.9× (1.5×) | 1.6× (1.2×) |
+| C++26, binding packs | 3.9×, 2.7× | 12×, 16× | 1.9× (1.5×) | 1.6× (1.2×) |
+| C++26, reflection engine | 7.2×, 5.4× | 20×, 27× | 3.5× (2.7×) | 2.6× (2.0×) |
 
 Per workload: the time of the baseline, and the speedup.
 
-| Workload | Save: baseline | master | C++17 | Engine | Load: baseline | master | C++17 | Engine |
+| Workload | Save: baseline | Cista++ master | C++17 | Engine | Load: baseline | Cista++ master | C++17 | Engine |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `pods`: 2 M plain structs | 45.1 ms | 3.0× | 10.1× | 10.1× | 74.1 ms | constant | constant | constant |
-| `pods-big-endian` | 44.3 ms | 1.9× | 3.5× | 10.1× | 69.4 ms | 23.0× | 23.0× | 26.0× |
-| `recs`: 300 k structs with string and vector | 15.8 ms | 1.6× | 2.8× | 4.4× | 27.2 ms | 29.9× | 26.9× | 33.9× |
-| `recs-new-buffer`: the same, a new buffer each time | 33.5 ms | 1.2× | 1.2× | 5.3× |  |  |  |  |
-| `recs-raw`: the same with `cista::raw` | 15.0 ms | 1.6× | 2.7× | 4.2× | 27.3 ms | 13.1× | 12.3× | 26.7× |
-| `recs-file`: 30 k of them, saved to a file | 1310 ms | 2.8× | 700× | 681× |  |  |  |  |
-| `forest`: 500 k `unique_ptr` | 24.9 ms | 6.3× | 7.3× | 17.1× | 13.4 ms | 16.4× | 18.1× | 50.6× |
-| `forest-deep-check` | 24.3 ms | 6.1× | 7.2× | 16.0× | 27.7 ms | 16.2× | 17.9× | 104× |
-| `msg`: one small message | 25 ns | 2.2× | 2.4× | 5.4× | 61 ns | 3.0× | 3.0× | 3.2× |
-| `msg-new-buffer` | 53 ns | 1.8× | 1.8× | 3.6× |  |  |  |  |
-| `msg-version` | 464 ns | 1.1× | 31.8× | 78.6× | 521 ns | 1.1× | 25.1× | 26.6× |
-| `msg-version-integrity` | 513 ns | 1.3× | 21.4× | 32.9× | 577 ns | 1.3× | 19.1× | 19.8× |
-| `msg-static-version` | 30 ns | 2.0× | 2.3× | 5.5× | 66 ns | 3.2× | 3.2× | 3.4× |
-| `strings`: 300 k | 2.46 ms | 1.6× | 2.2× | 2.7× | 4.46 ms | 9.4× | 10.1× | 31.6× |
-| `strings-shuffled`: characters scattered in memory | 6.68 ms | 1.3× | 1.3× | 2.6× | 4.88 ms | 5.4× | 5.4× | 7.9× |
-| `deep-nesting`: vectors in 3 levels | 1.59 ms | 1.5× | 1.7× | 3.2× | 4.11 ms | 16.5× | 18.7× | 35.7× |
-| `raw-pointers`: 100 k graph nodes | 6.18 ms | 1.3× | 2.7× | 4.3× | 6.31 ms | 9.2× | 10.6× | 19.6× |
-| `hash-map`: 200 k plain entries | 1.31 ms | 4.7× | 10.3× | 9.4× | 3.75 ms | 25.1× | 116× | 116× |
-| `hash-map-strings`: 100 k string keys | 1.33 ms | 1.3× | 1.7× | 2.7× | 2.20 ms | 4.8× | 5.7× | 9.3× |
-| `indexed-pods`: 500 k `cista::indexed` | 26.7 ms | 6.3× | 20.3× | 28.6× | 18.2 ms | constant | constant | constant |
-| `ints-big-endian`: 5 M integers | 7.18 ms | 1.1× | 2.5× | 7.9× | 3.49 ms | 2.7× | 2.7× | 5.1× |
-| `wide-strings`: 100 k UTF-16 strings | 2.66 ms | 2.9× | 2.9× | 4.4× | 3.79 ms | 17.4× | 19.1× | 63.7× |
-| `rtree`: 500 k integers, a third deleted | 4.74 ms | 1.5× | 2.6× | 2.8× | 0.54 ms | 4.1× | 4.7× | 4.3× |
-| `rtree-file`: 50 k, saved to a file | 180 ms | 453× | 414× | 403× |  |  |  |  |
+| `pods`: 2 M plain structs | 46.5 ms | 3.1× | 10.4× | 10.4× | 76.4 ms | constant | constant | constant |
+| `pods-big-endian` | 45.1 ms | 1.9× | 3.5× | 10.3× | 72.5 ms | 23.9× | 23.6× | 27.5× |
+| `recs`: 300 k structs with string and vector | 16.1 ms | 1.5× | 2.8× | 4.5× | 28.0 ms | 30.1× | 27.9× | 34.6× |
+| `recs-new-buffer`: the same, a new buffer each time | 34.5 ms | 1.2× | 1.2× | 5.3× |  |  |  |  |
+| `recs-raw`: the same with `cista::raw` | 15.3 ms | 1.5× | 2.7× | 4.2× | 28.0 ms | 13.3× | 12.7× | 27.1× |
+| `recs-file`: 30 k of them, saved to a file | 1377 ms | 2.8× | 704× | 715× |  |  |  |  |
+| `forest`: 500 k `unique_ptr` | 26.2 ms | 6.2× | 7.5× | 17.8× | 14.0 ms | 16.3× | 17.8× | 50.1× |
+| `forest-deep-check` | 25.3 ms | 6.1× | 7.2× | 16.4× | 28.6 ms | 15.9× | 17.5× | 106× |
+| `msg`: one small message | 27 ns | 2.3× | 2.5× | 5.6× | 64 ns | 2.9× | 2.9× | 3.2× |
+| `msg-new-buffer` | 55 ns | 1.7× | 1.7× | 3.6× |  |  |  |  |
+| `msg-version` | 480 ns | 1.1× | 32.9× | 80.0× | 559 ns | 1.2× | 25.4× | 26.9× |
+| `msg-version-integrity` | 536 ns | 1.2× | 22.1× | 34.4× | 621 ns | 1.3× | 19.2× | 20.0× |
+| `msg-static-version` | 31 ns | 2.0× | 2.3× | 5.5× | 72 ns | 3.2× | 3.2× | 3.4× |
+| `strings`: 300 k | 2.44 ms | 1.5× | 2.1× | 2.8× | 4.60 ms | 9.2× | 10.0× | 30.8× |
+| `strings-shuffled`: characters scattered in memory | 8.03 ms | 1.5× | 1.5× | 2.8× | 5.08 ms | 5.4× | 5.4× | 8.0× |
+| `deep-nesting`: vectors in 3 levels | 1.59 ms | 1.5× | 1.6× | 3.1× | 4.22 ms | 17.2× | 18.9× | 35.4× |
+| `raw-pointers`: 100 k graph nodes | 6.43 ms | 1.3× | 2.8× | 4.4× | 6.55 ms | 9.4× | 11.0× | 19.7× |
+| `hash-map`: 200 k plain entries | 1.35 ms | 4.7× | 10.0× | 9.2× | 3.91 ms | 26.3× | 120× | 117× |
+| `hash-map-strings`: 100 k string keys | 1.41 ms | 1.3× | 1.8× | 2.6× | 2.28 ms | 4.8× | 5.6× | 9.1× |
+| `indexed-pods`: 500 k `cista::indexed` | 28.7 ms | 6.7× | 21.3× | 30.5× | 18.8 ms | constant | constant | constant |
+| `ints-big-endian`: 5 M integers | 7.42 ms | 1.2× | 2.6× | 7.7× | 3.68 ms | 2.7× | 2.8× | 6.5× |
+| `wide-strings`: 100 k UTF-16 strings | 2.68 ms | 3.0× | 3.0× | 4.4× | 3.88 ms | 17.1× | 19.6× | 62.2× |
+| `rtree`: 500 k integers, a third deleted | 4.73 ms | 1.5× | 2.6× | 2.8× | 0.55 ms | 4.2× | 4.8× | 4.0× |
+| `rtree-file`: 50 k, saved to a file | 193 ms | 434× | 395× | 441× |  |  |  |  |
 
 - Loading `pods` and `indexed-pods` takes about 300 ns or less, whatever the size.
-- The two `msg-version` workloads gain most over `master`, because their type hash is no
-  longer computed for every message.
+- The two `msg-version` workloads gain most over Cista++ `master`, because their type hash
+  is no longer computed for every message.
 - The baseline uses another hash function (FNV1A). This is part of the gain of
   `msg-version-integrity`, `hash-map` and `hash-map-strings`.
-- `rtree-file` is saved 0.05 ms slower than on `master`, which does not clear deleted
-  entries (section 10.5).
-- Loading `recs` takes 11% longer in C++17 than on `master`, with fewer instructions.
+- In C++17, `rtree-file` is saved 0.04 ms slower than with Cista++ `master`, which does
+  not clear deleted entries (section 10.5).
+- Loading `recs` takes 8% longer in C++17 than with Cista++ `master`, with fewer
+  instructions.
 - Treat differences below about 10% as noise. Instruction counts are stable: the ones of
   the engine are in `tools/bench/results-engine.txt`.
 
@@ -990,15 +994,15 @@ One file that saves and loads 30 structs with 50 to 80 members each, at `-O2`:
 
 | Build | CPU time | Peak memory | Compiler instructions | Code size |
 |---|---:|---:|---:|---:|
-| Baseline, C++17 | 26.7 s | 3,347 MB | 212.8 G | 184 kB |
-| master (`b42da7b`), C++17 | 12.4 s | 670 MB | 115.1 G | 359 kB |
-| C++17 | 4.2 s | 527 MB | 33.8 G | 89 kB |
-| C++26, binding packs | 4.2 s | 480 MB | 31.0 G | 85 kB |
-| C++26, reflection engine | 4.5 s | 432 MB | 37.4 G | 93 kB |
+| Original Cista++ master (`4d94489`, the baseline), C++17 | 28.3 s | 3,347 MB | 213.3 G | 184 kB |
+| Improved Cista++ master (`b42da7b`), C++17 | 13.3 s | 669 MB | 115.1 G | 359 kB |
+| C++17 | 4.5 s | 526 MB | 33.8 G | 89 kB |
+| C++26, binding packs | 4.5 s | 479 MB | 31.0 G | 85 kB |
+| C++26, reflection engine | 4.9 s | 431 MB | 37.4 G | 93 kB |
 
-A file that only computes the type hashes of these structs takes 1.1 s in C++17 and
-2.1 s with the engine, against 7.5 s with the baseline and 2.5 s with `master`.
-Including the header takes about twice as long in C++26 (1.4 s) as in C++17 (0.7 s),
+A file that only computes the type hashes of these structs takes 1.2 s in C++17 and
+2.4 s with the engine, against 8.1 s with the baseline and 2.7 s with Cista++ `master`.
+Including the header takes about twice as long in C++26 (1.3 to 1.5 s) as in C++17 (0.7 s),
 mostly because of larger standard headers. The same is true of the baseline.
 
 ### 11.3 Reproducing
@@ -1058,11 +1062,11 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `cista-fuzz-replay` | All 8 fuzz targets with the engine, 5,000 mutations each, with address and undefined-behaviour sanitizers |
 | `cista-test-ubsan` | Compile-time hashes still build with `-fsanitize=undefined` |
 
-`cista-test` and `cista-test-single-header` run the test files in C++17, the same
-names with `-26` run them in C++26. `.github/workflows/cpp26.yml` runs all of this with
-GCC 16. Its benchmark job, built at `-O3`, fails if a workload executes over 5% more
-instructions than `master` (or more than its limit in `tools/bench/exceptions.txt`), or
-if the engine misses the targets in `tools/bench/targets-engine.txt`.
+`cista-test` and `cista-test-single-header` run the test files in C++17, the same names
+with `-26` run them in C++26. `.github/workflows/cpp26.yml` runs all of this with GCC 16.
+Its benchmark job, built at `-O3`, fails if a workload executes over 5% more instructions
+than Cista++ `master` (or more than its limit in `tools/bench/exceptions.txt`), or if the
+engine misses the targets in `tools/bench/targets-engine.txt`.
 
 To run the engine tests locally:
 
@@ -1107,7 +1111,7 @@ upstream's `b42da7b` merged:
 | | `cista-test-single-header` | 468 of 468 |
 
 ¹ The other 10, the `graph` tests, compare with checksums of WYHASH. They fail in the
-same way on upstream's `master` with this setting. CI leaves them out of its run with
+same way on Cista++ `master` with this setting. CI leaves them out of its run with
 FNV1A. The tests do not compile with XXH3 there, nor here.
 
 ² Built with `-m32 -malign-double`, and run with QEMU. MSVC, which CI uses for 32 bits, aligns
