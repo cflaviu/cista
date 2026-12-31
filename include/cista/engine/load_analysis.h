@@ -243,6 +243,20 @@ consteval bool des_verbatim() {
   }
 }
 
+template <typename Ctx, typename T>
+inline constexpr auto load_node_v =
+    make_node(^^is_known_deserialize_v, ^^Ctx, ^^T);
+
+template <typename Ctx, typename T>
+inline constexpr auto load_facts_v = find_facts(^^load_node_v, ^^Ctx, ^^T);
+
+// True if loading a T can write to the buffer: to convert a number or a raw
+// pointer, or in a function of the user.
+template <typename Ctx, typename T>
+inline constexpr bool may_write_v =
+    endian_conversion_necessary<Ctx::MODE>() || load_facts_v<Ctx, T>.unknown_ ||
+    load_facts_v<Ctx, T>.raw_pointer_ || load_facts_v<Ctx, T>.raw_block_;
+
 // ---- Can the first pass change what it has already checked?
 //
 // It writes numbers (converted endianness) and raw pointers where it finds
@@ -251,32 +265,11 @@ consteval bool des_verbatim() {
 // writes change that object after its own checks. Only a second pass finds
 // that. Until then, nothing may rely on an earlier check except for the code
 // that directly follows it, and cista_is_consistent() is not called.
-consteval bool conversions_may_overwrite(std::meta::info const is_known,
-                                         std::meta::info const ctx,
-                                         std::meta::info const t,
-                                         bool const converts_numbers) {
-  auto const reaches = [&](auto const matches) {
-    return !type_search{is_known, ctx, matches}.find(t).empty();
-  };
-  constexpr auto const writes_raw_pointer = [](node_kind const k,
-                                               std::meta::info const x) {
-    return is_unknown(k) || std::meta::is_pointer_type(x) ||
-           (k == node_kind::nested && meta_bool(^^has_raw_block_pointer_v, x));
-  };
-  constexpr auto const needs_final_state = [](node_kind const k,
-                                              std::meta::info const x) {
-    return is_unknown(k) || (k == node_kind::nested &&
-                             (meta_bool(^^points_to_block_v, x) ||
-                              meta_bool(^^has_consistency_check_v, x)));
-  };
-  return (converts_numbers || reaches(writes_raw_pointer)) &&
-         reaches(needs_final_state);
-}
-
 template <typename Ctx, typename T>
 inline constexpr bool conversions_may_overwrite_v =
-    conversions_may_overwrite(^^is_known_deserialize_v, ^^Ctx, ^^T,
-                              endian_conversion_necessary<Ctx::MODE>());
+    may_write_v<Ctx, T> &&
+    (load_facts_v<Ctx, T>.unknown_ || load_facts_v<Ctx, T>.block_ ||
+     load_facts_v<Ctx, T>.consistency_check_);
 
 // True if the check_ptr of T and Cista's check_state for T cover everything
 // that T's recurse visits: members and elements lie in checked memory then,
@@ -314,15 +307,14 @@ inline constexpr bool converts_own_fields_v =
 
 // The second pass finds objects that the first pass has changed after their
 // checks, and with DEEP_CHECK it follows non-owning pointers. It has nothing to
-// do if
-// neither is possible and no user overload could do something else.
+// do if neither is possible and no user overload could do something else.
 template <typename Ctx, typename T>
 inline constexpr bool needs_second_pass_v =
 #if defined(CISTA_NO_PTR_ELISION)
     true;
 #else
     (is_mode_enabled(Ctx::MODE, mode::DEEP_CHECK) &&
-     may_reach_raw_ptr(^^is_known_deserialize_v, ^^Ctx, ^^T)) ||
+     (load_facts_v<Ctx, T>.unknown_ || load_facts_v<Ctx, T>.pointer_)) ||
     conversions_may_overwrite_v<Ctx, T>;
 #endif
 
