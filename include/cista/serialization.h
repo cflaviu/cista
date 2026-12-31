@@ -9,7 +9,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -26,6 +25,7 @@
 #include "cista/endian/conversion.h"
 #include "cista/engine/byte_range.h"
 #include "cista/engine/container_model.h"
+#include "cista/engine/ctrl_bytes.h"
 #include "cista/engine/load_analysis.h"
 #include "cista/engine/memory_target.h"
 #include "cista/engine/overload_tags.h"
@@ -1266,15 +1266,14 @@ serialize(Ctx& c,
                 !detail::zero_padding_v<Ctx>) {
     // The entries were copied in their complete representation above.
   } else if (origin->entries_ != nullptr) {
-    auto i = 0u;
-    for (auto it = start;
-         it != start + static_cast<offset_t>(origin->capacity_ *
-                                             serialized_size<T>());
-         it += serialized_size<T>(), ++i) {
-      if (Type::is_full(origin->ctrl_[i])) {
-        serialize(c, static_cast<T*>(origin->entries_ + i), it);
-      }
-    }
+    // Not const: a serialize() of the user could take a T*.
+    auto* const entries = static_cast<T*>(origin->entries_);
+    detail::for_each_full<false>(
+        ptr_cast(origin->ctrl_), static_cast<std::size_t>(origin->capacity_),
+        [&](std::size_t const i) {
+          serialize(c, entries + i,
+                    start + static_cast<offset_t>(i * serialized_size<T>()));
+        });
   }
   return detail::overload_tag(origin);
 }
@@ -2666,35 +2665,39 @@ CISTA_FORCE_INLINE
   c.check_bool(el->self_allocated_);
   c.require(!el->self_allocated_, "hash storage: self-allocated");
 
-  c.require(el->ctrl_[el->capacity_] == Type::END,
-            "hash storage: end ctrl byte");
-  c.require(std::all_of(ptr_cast(el->ctrl_),
-                        ptr_cast(el->ctrl_) + el->capacity_ + 1U + Type::WIDTH,
-                        [](typename Type::ctrl_t const ctrl) {
-                          return Type::is_empty(ctrl) ||
-                                 Type::is_deleted(ctrl) ||
-                                 Type::is_full(ctrl) ||
-                                 ctrl == Type::ctrl_t::END;
-                        }),
-            "hash storage: ctrl bytes must be empty or deleted or full");
-
   using st_t = typename Type::size_type;
-  for (auto i = st_t{0U}; i != Type::WIDTH; ++i) {
-    c.require(el->ctrl_[el->capacity_ + 1U + i] ==
-                  (i < el->capacity_ ? el->ctrl_[i] : Type::EMPTY),
-              "hash storage: cloned ctrl bytes");
-  }
+  auto total_empty = st_t{0U}, total_full = st_t{0U}, total_deleted = st_t{0U};
+  if (auto const n = detail::count_ctrl_bytes(ptr_cast(el->ctrl_), capacity);
+      n.valid_) {
+    total_empty = n.empty_;
+    total_full = n.full_;
+    total_deleted = el->capacity_ - total_empty - total_full;
+  } else {
+    // A small table, or there is an error: look at every byte.
+    c.require(el->ctrl_[el->capacity_] == Type::END,
+              "hash storage: end ctrl byte");
+    c.require(
+        std::all_of(ptr_cast(el->ctrl_),
+                    ptr_cast(el->ctrl_) + el->capacity_ + 1U + Type::WIDTH,
+                    [](typename Type::ctrl_t const ctrl) {
+                      return Type::is_empty(ctrl) || Type::is_deleted(ctrl) ||
+                             Type::is_full(ctrl) || ctrl == Type::ctrl_t::END;
+                    }),
+        "hash storage: ctrl bytes must be empty or deleted or full");
 
-  auto [total_empty, total_full, total_deleted] = std::accumulate(
-      ptr_cast(el->ctrl_), ptr_cast(el->ctrl_) + el->capacity_,
-      std::tuple{st_t{0U}, st_t{0U}, st_t{0U}},
-      [](std::tuple<st_t, st_t, st_t> const acc,
-         typename Type::ctrl_t const& ctrl) {
-        auto const [empty, full, deleted] = acc;
-        return std::tuple{Type::is_empty(ctrl) ? empty + 1 : empty,
-                          Type::is_full(ctrl) ? full + 1 : full,
-                          Type::is_deleted(ctrl) ? deleted + 1 : deleted};
-      });
+    for (auto i = st_t{0U}; i != Type::WIDTH; ++i) {
+      c.require(el->ctrl_[el->capacity_ + 1U + i] ==
+                    (i < el->capacity_ ? el->ctrl_[i] : Type::EMPTY),
+                "hash storage: cloned ctrl bytes");
+    }
+
+    for (auto i = st_t{0U}; i != el->capacity_; ++i) {
+      auto const ctrl = el->ctrl_[i];
+      total_empty += Type::is_empty(ctrl) ? 1U : 0U;
+      total_full += Type::is_full(ctrl) ? 1U : 0U;
+      total_deleted += Type::is_deleted(ctrl) ? 1U : 0U;
+    }
+  }
 
   c.require(el->size_ == total_full, "hash storage: size");
   c.require(total_empty + total_full + total_deleted == el->capacity_,
@@ -2717,15 +2720,10 @@ CISTA_FORCE_INLINE
             Fn&& fn) {
   // Not with the iterators of the table: they follow the control bytes, which
   // an entry of a crafted buffer could change.
-  using Type = hash_storage<T, Ptr, GetKey, GetValue, Hash, Eq>;
   auto* const entries = ptr_cast(el->entries_);
-  auto const* const ctrl = ptr_cast(el->ctrl_);
-  auto const capacity = el->capacity_;
-  for (auto i = typename Type::size_type{0U}; i != capacity; ++i) {
-    if (Type::is_full(ctrl[i])) {
-      fn(entries + i);
-    }
-  }
+  detail::for_each_full<true>(ptr_cast(el->ctrl_),
+                              static_cast<std::size_t>(el->capacity_),
+                              [&](std::size_t const i) { fn(entries + i); });
   return detail::overload_tag(el);
 }
 
