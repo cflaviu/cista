@@ -17,8 +17,8 @@
 //
 // Testing switch: CISTA_ENGINE_CONSERVATIVE makes every analysis of the
 // reflection engine give its safe answer (nothing is verbatim, every pointer
-// may be reachable, every object is bounds-checked). The output must not
-// change.
+// may be reachable, every object is bounds-checked), and turns off everything
+// that is only there for speed. The output must not change.
 //
 // Note: __has_include(<meta>) is true on GCC 16 even in C++17 mode, so it
 // cannot be used for detection.
@@ -65,6 +65,9 @@
 #endif
 #if !defined(CISTA_NO_CHECK_ELISION)
 #define CISTA_NO_CHECK_ELISION
+#endif
+#if !defined(CISTA_NO_DIRECT_SAVE)
+#define CISTA_NO_DIRECT_SAVE
 #endif
 #endif
 
