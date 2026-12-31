@@ -30,6 +30,7 @@
 #include "cista/engine/memory_target.h"
 #include "cista/engine/overload_tags.h"
 #include "cista/engine/padding.h"
+#include "cista/engine/prefetch.h"
 #include "cista/engine/save_analysis.h"
 #include "cista/exception.h"
 #include "cista/force_inline.h"
@@ -762,6 +763,7 @@ void serialize_elements(Ctx& c, T const* el, std::size_t const size,
                         offset_t const pos) {
   if constexpr (!ser_verbatim_v<Ctx, T>) {
     for (auto i = std::size_t{0U}; i != size; ++i) {
+      prefetch_after(c, el, i, size);
       serialize(c, el + i,
                 pos + static_cast<offset_t>(i * serialized_size<T>()));
     }
@@ -783,6 +785,7 @@ void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t const size,
     write_converted(c, pos, el, size);
   } else {
     for (auto i = std::size_t{0U}; i != size; ++i) {
+      prefetch_after(c, el, i, size);
       auto const to = pos + static_cast<offset_t>(i * serialized_size<T>());
       std::memcpy(c.t_.addr(to), static_cast<void const*>(el + i),
                   serialized_size<T>());

@@ -69,6 +69,9 @@
 #if !defined(CISTA_NO_DIRECT_SAVE)
 #define CISTA_NO_DIRECT_SAVE
 #endif
+#if !defined(CISTA_NO_PREFETCH)
+#define CISTA_NO_PREFETCH
+#endif
 #endif
 
 // The backend that reads plain aggregates.

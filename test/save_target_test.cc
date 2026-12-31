@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
-#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -168,6 +167,21 @@ void serialize(Ctx& c, custom const* origin, cista::offset_t const pos) {
   c.write(pos, origin->x_ + 1U);
 }
 
+// An anonymous union: reflection cannot read the members. But serialize() is
+// a function of the user, too.
+struct tagged {
+  std::uint32_t tag_;
+  union {
+    std::uint32_t number_;
+    float real_;
+  };
+  data::string text_;
+};
+template <typename Ctx>
+void serialize(Ctx& c, tagged const* origin, cista::offset_t const pos) {
+  cista::serialize(c, &origin->text_, pos + cista_member_offset(tagged, text_));
+}
+
 struct alignas(64) line {
   data::array<std::uint32_t, 16U> x_;  // no padding
 };
@@ -185,11 +199,7 @@ static_assert(writes_to_memory<without_padding>);
 static_assert(writes_to_memory<with_padding>);
 static_assert(writes_to_memory<labeled_line>);
 static_assert(!writes_to_memory<data::vector<custom>>);
-
-// All of the memory is used.
-constexpr auto const kMaxUnused = std::size_t{0U};
-#else
-constexpr auto const kMaxUnused = std::numeric_limits<std::size_t>::max();
+static_assert(!writes_to_memory<data::vector<tagged>>);
 #endif
 
 graph make_graph(std::uint32_t const n) {
@@ -224,7 +234,11 @@ void check_targets(T const& value) {
   // Memory that is new, too small, used before, and more than enough.
   auto const saved = cista::serialize<Mode>(value);
   CHECK(saved == expected);
-  CHECK(saved.capacity() - saved.size() <= kMaxUnused);
+#if CISTA_TEST_WRITES_TO_MEMORY
+  if constexpr (writes_to_memory<T>) {
+    CHECK(saved.capacity() == saved.size());
+  }
+#endif
   auto b = cista::buf{};
   b.reserve(1U);
   cista::serialize<Mode>(b, value);
@@ -317,6 +331,34 @@ TEST_CASE("the same bytes for every target: a gap at the end") {
     x.numbers_.resize(1U + i % 3U, std::uint16_t{0xFFFFU});
     check_targets<cista::mode::NONE>(x);
     check_buffer<cista::mode::ZERO_PADDING>(x);
+  }
+}
+
+TEST_CASE("the same bytes for every target: a type with its own function") {
+  auto x = data::vector<tagged>{};
+  for (auto i = 0U; i != 40U; ++i) {
+    x.emplace_back();
+    x.back().tag_ = 0U;
+    x.back().number_ = i;
+    x.back().text_ = text(i);
+  }
+  check_targets<cista::mode::NONE>(x);
+}
+
+// The blocks of the elements that come next are loaded ahead, 16 elements at a
+// time, if they are far from each other.
+TEST_CASE("the same bytes for every target: scattered blocks") {
+  for (auto const n : {1U, 2U, 15U, 16U, 17U, 18U, 31U, 32U, 33U, 34U, 50U}) {
+    auto x = data::vector<item>{};
+    auto y = data::vector<data::unique_ptr<item>>{};
+    for (auto i = 0U; i != n; ++i) {
+      x.emplace_back(item{i, text(i), {}});
+      x.back().numbers_.resize(1100U, i);
+      y.emplace_back(i % 7U == 0U ? data::unique_ptr<item>{}
+                                  : data::make_unique<item>(make_item(i)));
+    }
+    check_targets<cista::mode::NONE>(x);
+    check_targets<cista::mode::NONE>(y);
   }
 }
 
