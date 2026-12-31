@@ -1,7 +1,15 @@
 # Performance: `master` vs `reflection`
 
 Run time, instruction counts and compile time of Cista with and without the work
-on the `reflection` branch. Measured on 2026-12-31.
+on the `reflection` branch. Measured on 2026-12-31, with commit `29383e9`.
+
+**Newer results** are in the
+[implementation document, section 11](cpp26-implementation.md#11-performance). This report
+does not include what its sections 10.4 and 10.5 say about saving directly to memory,
+prediction, files, large blocks, hash tables and pointers. The benchmark has changed, too:
+the time to save does not include a copy of the output any more, so do not compare its
+numbers with the ones below. To reproduce the ones below, use the benchmark of commit
+`29383e9`.
 
 | Build | Source | Compiler flags |
 |---|---|---|

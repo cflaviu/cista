@@ -25,7 +25,7 @@ It is an open source (MIT license) library for high-performance serialization an
 What Wirebuf adds to Cista++:
 
   - **C++26 reflection:** private members, base classes and bit-fields work with one annotation. Needs GCC 16 or newer.
-  - **Performance:** on average, saving is 1.5 times and loading 1.8 times as fast as in Cista++ with C++26 reflection, and 1.45 and 1.5 times with C++17 (GCC 16, `-O2`). Messages with a type hash gain the most. Without them, the averages are 1.12 and 1.3 times with reflection, and 1.08 and 1.05 times with C++17. A few cases are slower: see the [performance report](docs/cpp26-performance-report.md).
+  - **Performance:** on average, saving is 3.5 times and loading 2.6 times as fast as in Cista++ with C++26 reflection, and 1.9 and 1.6 times with C++17 (GCC 16, `-O2`). Messages with a type hash gain the most. Without them, the averages are 2.7 and 2.0 times with reflection, and 1.5 and 1.2 times with C++17. Files are not included: saving 30,000 records with strings and vectors to one is more than 200 times as fast. A few cases are slower. See the [measurements](docs/cpp26-implementation.md#11-performance).
 
 What stays the same: the code still uses the names of Cista++, such as the namespace `cista`, the include path `cista/` and the `CISTA_` macros. The serialized format has not changed either.
 
@@ -160,7 +160,7 @@ auto e = cista::deserialize<entries, kMode>(buf.buf_);
 Compiled as C++26 by GCC 16 or newer with `-freflection`, Wirebuf reads types with
 static reflection. The serialized format stays the same.
 
-  - Faster than the C++17 build without reflection for types with pointers: up to 1.3 times when saving and 3.4 times when loading (GCC 16, `-O2`). See the [performance report](docs/cpp26-performance-report.md).
+  - Faster than the C++17 build without reflection: up to 4.4 times when saving and 5.8 times when loading (GCC 16, `-O2`). See the [measurements](docs/cpp26-implementation.md#11-performance).
   - Type hashes are constants: small messages with `WITH_VERSION` are saved and loaded more than 10 times as fast as in Cista++ (also in C++17, with GCC 12 or newer).
   - One annotation for private members, base classes and bit-fields, instead of `cista_members()`.
   - Annotations to skip members and to reject invalid enum values.
@@ -173,7 +173,7 @@ Switching from Cista++? [Changes for existing code](docs/cpp26-implementation.md
 
 These are the published results of Cista++. They compare it with other libraries and were not measured with Wirebuf.
 Have a look at the [benchmark repository](https://github.com/felixguendling/cpp-serialization-benchmark) for more details.
-For Wirebuf compared with Cista++, see the [performance report](docs/cpp26-performance-report.md).
+For Wirebuf compared with Cista++, see the [measurements](docs/cpp26-implementation.md#11-performance) and an older, more detailed [performance report](docs/cpp26-performance-report.md).
 
 | Library                                               | Serialize      | Deserialize     | Fast Deserialize |   Traverse | Deserialize & Traverse |      Size  |
 | :---                                                  |           ---: |            ---: |             ---: |       ---: |                   ---: |       ---: |
