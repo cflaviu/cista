@@ -34,8 +34,11 @@ struct nested {
   char y_{4};
 };
 
+// Nothing is left out of cista_members(). MSVC needs to be told: it cannot say
+// where the padding is.
 struct base {
   auto cista_members() { return std::tie(l_, c_); }
+  auto cista_unlisted_members() { return std::tie(); }
   std::int64_t l_{7};
   char c_{5};
 };
@@ -43,6 +46,7 @@ struct base {
 // Depending on the ABI, z_ and s_ are stored in the padding at the end of base.
 struct derived : base {
   auto cista_members() { return std::tie(*static_cast<base*>(this), z_, s_); }
+  auto cista_unlisted_members() { return std::tie(); }
   char z_{9};
   cista::strong<std::uint8_t, struct s_tag> s_{11};
 };
