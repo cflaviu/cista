@@ -36,9 +36,9 @@ this version. Both C++26 columns need GCC 16.
 | | Baseline | C++17 | C++26 | C++26 and `-freflection` |
 |---|---|---|---|---|
 | Wire format | reference | identical ¹ | identical ¹ | identical ¹ |
-| Save speed: mean, median ² | 1× | 2.6×, 1.7× | 2.5×, 1.7× | 2.6×, 1.7× |
-| Load speed: mean, median ² | 1× | 11×, 17× | 11×, 17× | 14×, 21× |
-| Compile time, 30 wide structs (section 11.2) | 30.9 s | 5.6 s | 5.9 s | 5.5 s |
+| Save speed: mean, median ² | 1× | 3.9×, 2.7× | 3.8×, 2.7× | 7.1×, 5.3× |
+| Load speed: mean, median ² | 1× | 12×, 15× | 12×, 15× | 20×, 26× |
+| Compile time, 30 wide structs (section 11.2) | 26.7 s | 4.2 s | 4.2 s | 4.5 s |
 | More than 128 members, empty bases, C-array members (section 3) | no | no | yes | yes |
 | Bases with data, private members | `cista_members()` | `cista_members()` | `cista_members()` | `cista_members()` or an annotation |
 | Skipped members, strict enums, schema hash | no | no | no | yes |
@@ -49,14 +49,13 @@ this version. Both C++26 columns need GCC 16.
 ¹ Except some wide strings and unused `rtree` entries (rule 1 below).
 
 ² Geometric mean and median of the speedups over the workloads of section 11.1, with
-GCC 16 at `-O2`. The two `msg-version` workloads gain about 19× and 12× when saving and
-lift that mean: the median is what a typical workload gains. With Clang, the C++17
-build gains less (section 11.1).
+GCC 16 at `-O2`. When saving to memory, the two `msg-version` workloads gain more than all
+others and lift the mean: the median is what a typical workload gains.
 
 ³ Some types with `cista_members()` need a hook (section 7).
 
 Clang and MSVC use the C++17 implementation in every language mode. The changes of
-sections 7, 8.1 and 10.4 apply to them as well.
+sections 7, 8.1 and 10.5 apply to them as well.
 
 Three rules hold in every build, with the exceptions named here:
 
@@ -142,8 +141,10 @@ C++17 implementation (section 9.1).
 | `CISTA_NO_REFLECTION`, `CISTA_NO_BINDING_PACKS` | never use that backend (section 9) |
 | `CISTA_PORTABLE` | types that C++17 cannot read are compile errors in C++26 builds, too |
 | `CISTA_NO_CT_TYPE_HASH` | compute type hashes at run time |
-| `CISTA_NO_VERBATIM`, `CISTA_NO_PTR_ELISION`, `CISTA_NO_CHECK_ELISION` | turn off one analysis (section 10) |
-| `CISTA_ENGINE_CONSERVATIVE` | turns off all three; the output does not change |
+| `CISTA_NO_VERBATIM`, `CISTA_NO_PTR_ELISION`, `CISTA_NO_CHECK_ELISION` | turn off one analysis (section 10.3) |
+| `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`, `CISTA_NO_BLOCK_ORDER`, `CISTA_NO_BYTE_PERMUTATION` | turn off one technique of section 10.4 |
+| `CISTA_ENGINE_CONSERVATIVE` | turns off all eight; the output does not change |
+| `CISTA_NO_HUGE_PAGES` | never ask Linux for pages of 2 MB, in any build (section 10.5) |
 
 **CUDA.** If `__CUDACC__` is defined, reflection is never used, whatever the flags.
 
@@ -437,7 +438,7 @@ classes do not inherit the hook.
   and `serialize` and `deserialize` of its own: Cista does not read the members of
   such a class. (For an aggregate, `cista::equal_to` ignores `operator==`.)
 - **`serialization_context`** has a third template parameter, `TrackPointers`, with
-  the default `true`.
+  the default `true`, and cannot be copied any more.
 - **Removed:** `serialization_context::compare`, and `cista::remove_all` for
   strings.
 
@@ -467,6 +468,14 @@ classes do not inherit the hook.
   buffers with such values that an older version wrote have to be written again: the
   type hash does not notice the difference.
 
+**Files and memory:**
+
+- **Saving to a `cista::file`** keeps up to 4 MB of the output in memory until
+  `serialize()` returns (section 10.5). So `serialize()` may only notice at its end that
+  the disk is full. It throws the same exceptions as before.
+- **Memory blocks of 4 MB or more** ask Linux for pages of 2 MB (section 10.5). They can
+  take up to 2 MB more memory than they need. `CISTA_NO_HUGE_PAGES` turns this off.
+
 **Stricter loading** (not with `UNCHECKED` or `CAST`):
 
 - **`cista::strong`** with a value that is not a number, such as a string or a pointer:
@@ -482,11 +491,16 @@ classes do not inherit the hook.
   own more bytes than the buffer has. So a small buffer cannot make loading visit the
   same elements again and again.
 - **Everything that has been converted** is checked once more in a second pass, also
-  without `DEEP_CHECK` (section 10.3). Your own hooks see both passes.
+  without `DEEP_CHECK` (section 10.3). Your own hooks see both passes. The engine leaves
+  the second pass out for data in the usual order, unless a function of yours takes
+  part (section 10.4).
 - **Your own containers** can have a function `bool cista_is_consistent() const`. Loading
   calls it after the members have been converted and checked.
 - **`rtree`** must have a valid structure: node kinds and sizes, links, height, number
   of entries and the free list.
+
+If the flag of a container that says who owns its memory is neither 0 nor 1, the error
+is now the one for a wrong owner, such as "vec self-allocated", not "valid bool".
 
 **New:** `rtree` works with `SERIALIZE_BIG_ENDIAN`, and so does a `strong` string or
 vector. A `strong` raw pointer is converted when loading. `free_self_allocated` frees the
@@ -509,6 +523,9 @@ that customizes `serialize`, `deserialize`, `convert_endian_and_ptr`, `check_sta
   other builds, so this declaration works everywhere.
 
 The return type of an overload is free.
+
+Loading can call `cista_is_consistent()` and `cista_members()` more often than before for
+the same object: once for the prediction of section 10.4, and again if that fails.
 
 An overload in the accepted form:
 
@@ -707,12 +724,12 @@ mode is `UNCHECKED`.
 **Pointer elision.** The serialization context records where objects were written, so
 that raw pointers and `offset_ptr` can be resolved later. A search through the type
 graph decides whether such a pointer can be reached from the root. If not, the
-recording is compiled out (`TrackPointers` is `false`).
+recording and its tables are compiled out (`TrackPointers` is `false`).
 
 **Check elision.** Members and elements lie inside an object that has just been
 checked, so they get no bounds and alignment check of their own. Pointers read from
-the buffer are always checked. There is no elision for types with `cista_members()` or
-user overloads, which could refer to any address.
+the buffer are always checked. There is no elision for types with user overloads or with
+a `cista_members()` of yours, which could refer to any address.
 
 **Second pass.** It finds objects that changed after they were checked: in a crafted
 buffer, two objects can share memory, and converting one in place then changes the
@@ -720,8 +737,9 @@ other. With `DEEP_CHECK`, it also follows non-owning pointers. Without `DEEP_CHE
 only runs if the first pass has converted something. It is compiled out if loading
 converts nothing in place and, with `DEEP_CHECK`, no non-owning pointer is reachable. It
 therefore stays for `cista::raw` containers, whose pointers are converted, and for
-containers with `SERIALIZE_BIG_ENDIAN`. If the first pass converts something,
-`cista_is_consistent()` is only called in the second one.
+containers with `SERIALIZE_BIG_ENDIAN`, but it does not run if the first pass finds the
+memory blocks in the usual order (section 10.4). If the first pass converts something, a
+container that is not consistent is only rejected in the second one.
 
 **Deeply nested data.** Loading descends into 32 nested containers. What lies deeper is
 put into a queue, and so are the targets of non-owning pointers. A crafted buffer cannot
@@ -734,30 +752,123 @@ type hash, which is cheaper and cannot collide.
 **Bitwise equality.** `cista::equal_to` uses one `memcmp` for types without padding
 whose leaves are all integers or enums without a user `operator==`.
 
+**One walk.** Pointer elision, the second pass and most of section 10.4 depend on what
+there is among all the types below the root. One walk through the type graph for saving
+and one for loading collect these facts (`graph_facts`), because a walk costs more compile
+time than the questions.
+
 **Switches.** `CISTA_NO_VERBATIM` turns off both verbatim analyses,
 `CISTA_NO_CHECK_ELISION` check elision, and `CISTA_NO_PTR_ELISION` pointer elision
 and the removal of the second pass. Bitwise equality has no switch.
 
 **What each analysis contributes.** Instructions per operation at `-O2`, measured with
-these switches on 2026-12-26. The bytes are the same in every column.
+these switches on 2026-12-31. The techniques of section 10.4 were on. The bytes are the
+same in every column.
 
 | Workload | | Engine | No verbatim | No pointer elision | No check elision | All off |
 |---|---|---:|---:|---:|---:|---:|
-| `pods` | save | 14.5 M | 194.5 M | 14.5 M | 14.5 M | 194.5 M |
-| | load | 379 | 379 | 379 | 386 | 416.0 M |
-| `pods-big-endian` | load | 48.0 M | 48.0 M | 48.0 M | 240.0 M | 292.0 M |
-| `recs` | save | 67.1 M | 94.4 M | 67.1 M | 67.1 M | 94.4 M |
-| | load | 55.1 M | 55.1 M | 55.1 M | 67.4 M | 133.2 M |
-| `forest` | save | 65.6 M | 87.6 M | 174.4 M | 65.6 M | 205.7 M |
-| | load | 20.0 M | 20.0 M | 20.0 M | 29.0 M | 56.5 M |
-| `forest-deep-check` | load | 20.0 M | 20.0 M | 40.0 M | 29.0 M | 101.5 M |
-| `indexed-pods` | save | 3.6 M | 48.6 M | 86.2 M | 3.6 M | 129.2 M |
+| `pods` | save | 3.7 M | 20.0 M | 3.7 M | 3.7 M | 26.0 M |
+| `pods-big-endian` | save | 9.5 M | 68.0 M | 9.5 M | 9.5 M | 108.0 M |
+| | load | 9.5 M | 54.0 M | 9.5 M | 9.5 M | 254.0 M |
+| `recs` | save | 38.1 M | 54.9 M | 38.1 M | 38.1 M | 54.9 M |
+| | load | 8.9 M | 8.9 M | 8.9 M | 8.9 M | 23.1 M |
+| `recs-raw` | load | 24.8 M | 24.8 M | 24.8 M | 35.4 M | 68.0 M |
+| `forest` | save | 26.7 M | 26.7 M | 33.6 M | 26.7 M | 33.6 M |
+| | load | 7.5 M | 7.5 M | 7.5 M | 7.5 M | 17.5 M |
+| `forest-deep-check` | load | 7.5 M | 7.5 M | 26.0 M | 7.5 M | 98.5 M |
+| `msg` | save | 111 | 111 | 236 | 111 | 236 |
+| `indexed-pods` | save | 0.9 M | 5.0 M | 11.5 M | 0.9 M | 11.5 M |
+| | load | 290 | 306 | 295 | 290 | 4.5 M |
 
-When loading, the verbatim analysis and check elision overlap: without the checks, the
-compiler removes the empty loop itself. Turning off either one alone costs little for
-`pods`, turning off both costs everything.
+When loading, the analyses overlap: often each of them alone is enough for the compiler
+to remove a loop. So turning off one often costs nothing, but turning off all of them
+more than doubles the instructions of every load in this table.
 
-### 10.4 Faster in every build
+### 10.4 Working with the memory
+
+The analyses save instructions. With large data, most of the time goes into waiting for
+the memory, and the following techniques reduce that. They rely on the analyses, so only
+the engine has them. The output does not change. If a function of yours saves or loads
+any of the types, direct saving, prediction and the single pass are off for the whole
+object.
+
+**Saving directly to memory** (`engine/memory_target.h`). A `cista::buf` checks its size
+for every write, and sets new bytes to 0 before it copies to them. If it holds a
+`byte_buf` or a `cista::buffer`, the engine writes behind its end instead, as far as the
+capacity goes, and sets the new size once.
+
+- A new buffer gets its memory at once, in the right size: a first pass over the data
+  counts the bytes. A buffer that has memory already grows geometrically.
+- Elements that need offsets are copied one by one, each just before its offsets are
+  set. So it is still in the L1 cache.
+- `std::vector` has no function that adds elements without setting them. The engine sets
+  its private pointer to the end, through reflection. It tries this at compile time with
+  the standard library in use. If that fails, and in the debug modes of libstdc++,
+  everything is written as in the other builds.
+
+**Loading scattered blocks ahead** (`engine/prefetch.h`). After sorting, for example, the
+blocks that the elements of a vector own are anywhere in memory, and the processor cannot
+know which one is next. So the blocks of the next 16 elements are loaded together. This
+would only cost time for blocks in order, so two samples per 16 elements decide.
+
+**Predicting where the blocks are** (`engine/predict.h`). `serialize()` writes the memory
+blocks one after the other, in the order in which `deserialize()` visits them. So the
+loader knows where each block has to start. If every pointer agrees and no block ends
+behind the buffer, then all blocks are in the buffer and aligned, and no two overlap.
+These two comparisons per block replace the usual checks. If anything is different,
+loading starts again with the usual checks: they decide if the data are valid. There is
+no prediction if loading changes the buffer (`cista::raw`, `SERIALIZE_BIG_ENDIAN`), because
+it could not start again, and none with `DEEP_CHECK` if there are non-owning pointers.
+
+**One pass instead of two** (`ordered_context` in `serialization.h`). If loading converts
+something in place, the first pass finds out if the blocks are in the same order as
+above. Then no two objects share memory, no conversion can have changed another object,
+and the second pass is left out. It stays with `DEEP_CHECK`, for data that are nested more
+than 32 levels deep, and for types with a `cista_members()` or `cista_is_consistent()` of
+yours, which could look at objects that have not been converted yet.
+
+**Converting whole structs** (`engine/byte_order.h`). With `SERIALIZE_BIG_ENDIAN`, a struct
+of numbers has the same bytes in another order, and this order is known at compile time.
+So one instruction converts 32 bytes, whatever members they belong to. This needs an
+x86-64 processor with AVX2. The program checks that at run time, so the build needs no
+flags.
+
+**Switches.** `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`,
+`CISTA_NO_BLOCK_ORDER` and `CISTA_NO_BYTE_PERMUTATION` turn off one technique each, in the
+order of this section.
+
+**What each technique contributes.** Time per operation at `-O2` with one technique turned
+off, measured with these switches on 2026-12-31. An empty cell means no difference above
+the noise.
+
+| Workload | | Engine | No direct saving | No loading ahead | No prediction | No single pass | No whole structs | All off |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `pods-big-endian` | save | 4.34 ms | 12.7 ms |  |  |  | 5.31 ms | 12.7 ms |
+| `pods-big-endian` | load | 2.66 ms |  |  |  |  | 3.00 ms | 3.01 ms |
+| `recs` | save | 3.48 ms | 5.55 ms |  |  |  |  | 5.42 ms |
+| `recs-new-buffer` | save | 6.32 ms | 28.4 ms |  |  |  |  | 27.7 ms |
+| `recs-raw` | save | 3.51 ms | 5.53 ms |  |  |  |  | 5.41 ms |
+| `recs-raw` | load | 1.00 ms |  |  |  | 1.87 ms |  | 1.89 ms |
+| `forest` | save | 1.47 ms | 2.73 ms |  |  |  |  | 2.61 ms |
+| `forest` | load | 0.27 ms |  |  | 0.45 ms |  |  | 0.45 ms |
+| `msg` | save | 4.7 ns | 9.3 ns |  |  |  |  | 8.9 ns |
+| `msg-new-buffer` | save | 14 ns | 28 ns |  |  |  |  | 28 ns |
+| `strings` | save | 0.85 ms | 1.28 ms |  |  |  |  | 1.26 ms |
+| `strings` | load | 0.14 ms |  |  | 0.26 ms |  |  | 0.26 ms |
+| `strings-shuffled` | save | 2.54 ms | 3.65 ms | 3.18 ms |  |  |  | 5.16 ms |
+| `strings-shuffled` | load | 0.61 ms |  |  | 0.70 ms |  |  | 0.69 ms |
+| `deep-nesting` | save | 0.49 ms | 0.96 ms |  |  |  |  | 0.94 ms |
+| `deep-nesting` | load | 0.11 ms |  |  | 0.17 ms |  |  | 0.16 ms |
+| `raw-pointers` | save | 1.42 ms | 2.21 ms |  |  |  |  | 2.19 ms |
+| `raw-pointers` | load | 0.32 ms |  |  | 0.44 ms |  |  | 0.44 ms |
+| `hash-map-strings` | save | 0.48 ms | 0.66 ms |  |  |  |  | 0.71 ms |
+| `hash-map-strings` | load | 0.23 ms |  |  | 0.33 ms |  |  | 0.33 ms |
+| `ints-big-endian` | save | 0.89 ms | 2.62 ms |  |  |  | 1.61 ms | 2.62 ms |
+| `ints-big-endian` | load | 0.64 ms |  |  |  |  | 1.30 ms | 1.31 ms |
+| `wide-strings` | save | 0.60 ms | 0.84 ms |  |  |  |  | 0.86 ms |
+| `wide-strings` | load | 0.06 ms |  |  | 0.13 ms |  |  | 0.13 ms |
+
+### 10.5 Faster in every build
 
 Type hashes are constants or computed once. `buf::write` appends without zero-filling
 first, if the data has at least 256 bytes and the buffer has an `insert` like that of
@@ -773,8 +884,27 @@ The nodes of an `rtree` can still hold entries that have been deleted, which mus
 reach the buffer. With integers as entries, and without `SERIALIZE_BIG_ENDIAN` or
 `ZERO_PADDING`, the vector saves blocks of 1 MiB of node copies in which these entries
 are cleared. In the other cases, it writes all nodes as they are, and each node then
-writes what differs, with cleared entries in blocks. This matters most for a
-`cista::file`, where every write is a seek, too.
+writes what differs, with cleared entries in blocks.
+
+**Files.** `serialize()` writes an object first and sets the offsets in it later. In a
+`FILE`, each step back costs several system calls. So `serialize()` works on blocks of
+64 kB in memory: the 64 that were used last, 4 MB at most, however large the file is.
+Large arrays go directly to the file. This needs a regular file that is not open in append
+mode, and there is no such cache on Windows.
+
+**Large blocks.** They are copied in parts of 1 MB. For more than some MB, `memcpy()` of
+glibc bypasses the caches. This can take three times as long if the target is less than
+700 bytes ahead of the source modulo 4096, and here it usually is. From 4 MB on, a
+`cista::buf` and a `cista::buffer` ask Linux for pages of 2 MB (`huge_pages.h`): with pages
+of 4 kB, the page faults of new memory take longer than writing the data.
+
+**Hash tables.** Saving and loading read eight control bytes at a time
+(`engine/ctrl_bytes.h`).
+
+**Non-owning pointers** (`engine/pointer_table.h`). In a buffer, they are resolved after
+everything else has been saved. Then the number of objects is known, so the table that
+finds them gets its final size at once. And the next pointers are known, so their places
+in the table are loaded into the cache ahead.
 
 `CISTA_COLD` keeps the functions that only throw out of line. The functions that save and
 load a single value are forced inline (`CISTA_FORCE_INLINE`), as in upstream's `master`;
@@ -787,59 +917,70 @@ on, because the call costs more than it saves for less.
 
 Measured on 2026-12-31 on an AMD Ryzen 7 7840HS with GCC 16.2, against the baseline
 in C++17, at `-O2`. The builds ran in turn, in 14 rounds of two runs each, and the
-best time counts.
+best time counts. Saving goes to a buffer that is used again, except for the workloads
+whose names end in `-new-buffer` and `-file`.
 
 Upstream's `master` has become much faster, too, since the baseline, partly because it
 has adopted optimizations of this work. The column "master" is its commit `b42da7b`,
-which is merged into this version. The
-[performance report](cpp26-performance-report.md) compares with that commit. It has the
-complete tables: times and instructions per workload, times at `-O3`, compile time at
-`-O0` and with Clang, the data of each workload and the method.
+which is merged into this version.
+
+The [performance report](cpp26-performance-report.md) compares an earlier state of this
+work, without section 10.4, with the same commit of `master`. It has more details:
+instructions per workload, times at `-O3`, compile time at `-O0` and with Clang, and the
+method. Its times for saving include a copy of the output, so they cannot be compared
+with the ones below.
 
 ### 11.1 Run time
 
-Geometric mean and median of the speedup in wall time. The load columns leave out `pods`
-and `indexed-pods`, whose constant-time load would dominate them, and the save columns
-`rtree-file`, the only workload that saves to a file.
+Geometric mean and median of the speedup in wall time against the baseline, and the mean
+against `master`, in parentheses without the two `msg-version` workloads. The load columns
+leave out `pods` and `indexed-pods`, whose constant-time load would dominate them, and the
+save columns the two workloads that save to a file.
 
-| Build | Save: mean, median | Load: mean, median |
-|---|---:|---:|
-| master, C++17 | 1.8×, 1.5× | 7.5×, 9.1× |
-| C++17 | 2.6×, 1.7× | 11×, 17× |
-| C++26, binding packs | 2.5×, 1.7× | 11×, 17× |
-| C++26, reflection engine | 2.6×, 1.7× | 14×, 21× |
+| Build | Save: mean, median | Load: mean, median | Save, against master | Load, against master |
+|---|---:|---:|---:|---:|
+| master, C++17 | 2.0×, 1.6× | 7.5×, 9.3× | 1× | 1× |
+| C++17 | 3.9×, 2.7× | 12×, 15× | 1.9× (1.5×) | 1.6× (1.2×) |
+| C++26, binding packs | 3.8×, 2.7× | 12×, 15× | 1.9× (1.5×) | 1.6× (1.2×) |
+| C++26, reflection engine | 7.1×, 5.3× | 20×, 26× | 3.5× (2.7×) | 2.6× (2.0×) |
 
 Per workload: the time of the baseline, and the speedup.
 
 | Workload | Save: baseline | master | C++17 | Engine | Load: baseline | master | C++17 | Engine |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `pods`: 2 M plain structs | 82.2 ms | 1.5× | 1.6× | 1.6× | 83.0 ms | constant | constant | constant |
-| `pods-big-endian` | 85.6 ms | 1.3× | 1.5× | 1.4× | 74.2 ms | 23.9× | 24.5× | 24.2× |
-| `recs`: 300 k structs with string and vector | 41.2 ms | 1.2× | 1.3× | 1.3× | 32.8 ms | 35.2× | 32.9× | 41.4× |
-| `forest`: 500 k `unique_ptr` | 31.5 ms | 6.2× | 6.1× | 8.5× | 16.0 ms | 18.6× | 19.6× | 32.2× |
-| `forest-deep-check` | 31.2 ms | 6.0× | 6.0× | 8.3× | 28.1 ms | 15.4× | 16.3× | 55.3× |
-| `msg`: one small message | 40 ns | 1.8× | 1.9× | 1.7× | 64 ns | 2.9× | 3.1× | 3.1× |
-| `msg-version` | 481 ns | 1.0× | 19.3× | 18.4× | 538 ns | 1.1× | 25.4× | 25.6× |
-| `msg-version-integrity` | 536 ns | 1.1× | 13.2× | 12.6× | 585 ns | 1.2× | 18.7× | 19.0× |
-| `msg-static-version` | 42 ns | 1.7× | 1.7× | 1.6× | 70 ns | 3.2× | 3.4× | 3.3× |
-| `strings`: 300 k | 2.93 ms | 1.4× | 1.6× | 1.7× | 4.59 ms | 9.1× | 9.7× | 13.0× |
-| `deep-nesting`: vectors in 3 levels | 1.83 ms | 1.6× | 1.6× | 1.6× | 4.33 ms | 16.8× | 19.2× | 24.5× |
-| `raw-pointers`: 100 k graph nodes | 6.50 ms | 1.2× | 1.2× | 1.2× | 6.54 ms | 9.0× | 10.7× | 13.6× |
-| `hash-map`: 200 k plain entries | 1.73 ms | 2.6× | 3.8× | 3.5× | 4.06 ms | 25.8× | 27.2× | 26.8× |
-| `hash-map-strings`: 100 k string keys | 1.72 ms | 0.9× | 1.1× | 1.1× | 2.21 ms | 4.6× | 4.6× | 4.5× |
-| `indexed-pods`: 500 k `cista::indexed` | 33.6 ms | 5.6× | 5.2× | 5.9× | 20.4 ms | constant | constant | constant |
-| `ints-big-endian`: 5 M integers | 8.49 ms | 1.1× | 1.1× | 1.2× | 3.51 ms | 2.5× | 2.6× | 2.7× |
-| `wide-strings`: 100 k UTF-16 strings | 3.14 ms | 2.4× | 2.3× | 2.4× | 3.83 ms | 16.6× | 16.8× | 24.0× |
-| `rtree`: 500 k integers, a third deleted | 8.12 ms | 1.2× | 1.7× | 1.7× | 0.54 ms | 4.0× | 4.4× | 4.3× |
-| `rtree-file`: 50 k, saved to a file | 193 ms | 489× | 427× | 414× |  |  |  |  |
+| `pods`: 2 M plain structs | 45.1 ms | 3.0× | 10.1× | 10.1× | 74.1 ms | constant | constant | constant |
+| `pods-big-endian` | 44.3 ms | 1.9× | 3.5× | 10.1× | 69.4 ms | 23.0× | 23.0× | 26.0× |
+| `recs`: 300 k structs with string and vector | 15.8 ms | 1.6× | 2.8× | 4.4× | 27.2 ms | 29.9× | 26.9× | 33.9× |
+| `recs-new-buffer`: the same, a new buffer each time | 33.5 ms | 1.2× | 1.2× | 5.3× |  |  |  |  |
+| `recs-raw`: the same with `cista::raw` | 15.0 ms | 1.6× | 2.7× | 4.2× | 27.3 ms | 13.1× | 12.3× | 26.7× |
+| `recs-file`: 30 k of them, saved to a file | 1310 ms | 2.8× | 700× | 681× |  |  |  |  |
+| `forest`: 500 k `unique_ptr` | 24.9 ms | 6.3× | 7.3× | 17.1× | 13.4 ms | 16.4× | 18.1× | 50.6× |
+| `forest-deep-check` | 24.3 ms | 6.1× | 7.2× | 16.0× | 27.7 ms | 16.2× | 17.9× | 104× |
+| `msg`: one small message | 25 ns | 2.2× | 2.4× | 5.4× | 61 ns | 3.0× | 3.0× | 3.2× |
+| `msg-new-buffer` | 53 ns | 1.8× | 1.8× | 3.6× |  |  |  |  |
+| `msg-version` | 464 ns | 1.1× | 31.8× | 78.6× | 521 ns | 1.1× | 25.1× | 26.6× |
+| `msg-version-integrity` | 513 ns | 1.3× | 21.4× | 32.9× | 577 ns | 1.3× | 19.1× | 19.8× |
+| `msg-static-version` | 30 ns | 2.0× | 2.3× | 5.5× | 66 ns | 3.2× | 3.2× | 3.4× |
+| `strings`: 300 k | 2.46 ms | 1.6× | 2.2× | 2.7× | 4.46 ms | 9.4× | 10.1× | 31.6× |
+| `strings-shuffled`: characters scattered in memory | 6.68 ms | 1.3× | 1.3× | 2.6× | 4.88 ms | 5.4× | 5.4× | 7.9× |
+| `deep-nesting`: vectors in 3 levels | 1.59 ms | 1.5× | 1.7× | 3.2× | 4.11 ms | 16.5× | 18.7× | 35.7× |
+| `raw-pointers`: 100 k graph nodes | 6.18 ms | 1.3× | 2.7× | 4.3× | 6.31 ms | 9.2× | 10.6× | 19.6× |
+| `hash-map`: 200 k plain entries | 1.31 ms | 4.7× | 10.3× | 9.4× | 3.75 ms | 25.1× | 116× | 116× |
+| `hash-map-strings`: 100 k string keys | 1.33 ms | 1.3× | 1.7× | 2.7× | 2.20 ms | 4.8× | 5.7× | 9.3× |
+| `indexed-pods`: 500 k `cista::indexed` | 26.7 ms | 6.3× | 20.3× | 28.6× | 18.2 ms | constant | constant | constant |
+| `ints-big-endian`: 5 M integers | 7.18 ms | 1.1× | 2.5× | 7.9× | 3.49 ms | 2.7× | 2.7× | 5.1× |
+| `wide-strings`: 100 k UTF-16 strings | 2.66 ms | 2.9× | 2.9× | 4.4× | 3.79 ms | 17.4× | 19.1× | 63.7× |
+| `rtree`: 500 k integers, a third deleted | 4.74 ms | 1.5× | 2.6× | 2.8× | 0.54 ms | 4.1× | 4.7× | 4.3× |
+| `rtree-file`: 50 k, saved to a file | 180 ms | 453× | 414× | 403× |  |  |  |  |
 
 - Loading `pods` and `indexed-pods` takes about 300 ns or less, whatever the size.
 - The two `msg-version` workloads gain most over `master`, because their type hash is no
   longer computed for every message.
 - The baseline uses another hash function (FNV1A). This is part of the gain of
   `msg-version-integrity`, `hash-map` and `hash-map-strings`.
-- `rtree-file` is saved 0.06 to 0.08 ms slower than on `master`, which does not clear deleted
-  entries (section 10.4).
+- `rtree-file` is saved 0.05 ms slower than on `master`, which does not clear deleted
+  entries (section 10.5).
+- Loading `recs` takes 11% longer in C++17 than on `master`, with fewer instructions.
 - Treat differences below about 10% as noise. Instruction counts are stable: the ones of
   the engine are in `tools/bench/results-engine.txt`.
 
@@ -849,15 +990,15 @@ One file that saves and loads 30 structs with 50 to 80 members each, at `-O2`:
 
 | Build | CPU time | Peak memory | Compiler instructions | Code size |
 |---|---:|---:|---:|---:|
-| Baseline, C++17 | 30.9 s | 3,347 MB | 212.7 G | 184 kB |
-| master (`b42da7b`), C++17 | 14.9 s | 668 MB | 115.1 G | 359 kB |
-| C++17 | 5.6 s | 540 MB | 37.4 G | 102 kB |
-| C++26, binding packs | 5.9 s | 508 MB | 36.2 G | 102 kB |
-| C++26, reflection engine | 5.5 s | 394 MB | 36.6 G | 88 kB |
+| Baseline, C++17 | 26.7 s | 3,347 MB | 212.8 G | 184 kB |
+| master (`b42da7b`), C++17 | 12.4 s | 670 MB | 115.1 G | 359 kB |
+| C++17 | 4.2 s | 527 MB | 33.8 G | 89 kB |
+| C++26, binding packs | 4.2 s | 480 MB | 31.0 G | 85 kB |
+| C++26, reflection engine | 4.5 s | 432 MB | 37.4 G | 93 kB |
 
-A file that only computes the type hashes of these structs takes 1.4 s in C++17 and
-2.5 s with the engine, against 8.8 s with the baseline and 3.1 s with `master`.
-Including the header takes about twice as long in C++26 (1.6 s) as in C++17 (0.8 s),
+A file that only computes the type hashes of these structs takes 1.1 s in C++17 and
+2.1 s with the engine, against 7.5 s with the baseline and 2.5 s with `master`.
+Including the header takes about twice as long in C++26 (1.4 s) as in C++17 (0.7 s),
 mostly because of larger standard headers. The same is true of the baseline.
 
 ### 11.3 Reproducing
@@ -904,6 +1045,13 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `crafted_buffer_test.cc` | Buffers with overlapping objects are rejected, and corrupted ones never cause an access outside the buffer |
 | `loadable_types_test.cc` | One function for a type is enough to load it, also a `serialize` for one target or mode only. The value of a `strong` is converted, checked and freed, unless you have a function for the `strong` type. What to do for a target that Cista does not know |
 | `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros |
+| `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know |
+| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly. Errors of a full disk are reported |
+| `pointer_table_test.cc` | Pointers that are resolved at the end find the same objects as pointers that are resolved at once |
+| `ctrl_bytes_test.cc` | Reading eight control bytes at a time gives the same result as reading one, for every value at every position |
+| `prediction_test.cc` | Whatever is loaded with the prediction passes the usual checks, too: with every byte of several buffers changed. Valid buffers in another order are still loaded |
+| `block_order_test.cc` | `serialize()` and `deserialize()` have the same order. Buffers in another order get the second pass, and can still be loaded |
+| `byte_order_test.cc` | Converting 32 bytes at a time gives the same bytes as converting every number |
 | `large_array_test.cc` | Large arrays do not exceed compiler limits |
 | `cista-compile-fail-test` | 55 files that must fail with their expected message, among them every way to read a bit-field without reflection, and loading types that Cista cannot read |
 | `cista-test-mixed-backends` | Two backends linked into one program |
@@ -932,28 +1080,34 @@ upstream's `b42da7b` merged:
 
 | Configuration | Program | Passed |
 |---|---|---|
-| Engine | `cista-test-26` | 552 of 552 |
-| | `cista-test-single-header-26` | 550 of 550 |
+| Engine | `cista-test-26` | 600 of 600 |
+| | `cista-test-single-header-26` | 598 of 598 |
 | | `cista-test-mixed-backends` | yes |
 | | `cista-compile-fail-test` | 55 of 55 |
 | | `cista-fuzz-replay` | yes |
-| Engine, address and undefined behaviour sanitizers | `cista-test-26` | 552 of 552, no reports |
-| Engine, under valgrind | `cista-test-26` | 552 of 552, no errors or leaks |
-| Engine, `CISTA_ENGINE_CONSERVATIVE` | `cista-test-26` | 552 of 552 |
-| Engine, run-time type hashes | `cista-test-26` | 551 of 551 |
-| Engine, FNV1A | `cista-test-26` | 542 of 552 ¹ |
-| Binding packs | `cista-test-26` | 504 of 504 |
-| Legacy, C++26 | `cista-test-26` | 490 of 490 |
-| Legacy, C++17 | `cista-test` | 488 of 488 |
-| | `cista-test-single-header` | 486 of 486 |
+| Engine, address and undefined behaviour sanitizers | `cista-test-26` | 600 of 600, no reports |
+| Engine, under valgrind | `cista-test-26` | 600 of 600, no errors or leaks |
+| Engine, `CISTA_ENGINE_CONSERVATIVE` | `cista-test-26` | 589 of 589 |
+| Engine, run-time type hashes | `cista-test-26` | 599 of 599 |
+| Engine, FNV1A | `cista-test-26` | 590 of 600 ¹ |
+| Binding packs | `cista-test-26` | 539 of 539 |
+| Legacy, C++26 | `cista-test-26` | 525 of 525 |
+| Legacy, C++17 | `cista-test` | 523 of 523 |
+| | `cista-test-single-header` | 521 of 521 |
 | | `cista-test-ubsan` | 10 of 10 |
-| Legacy, C++17, under valgrind | `cista-test` | 488 of 488, no errors or leaks |
-| Legacy, C++23 | `cista-test-23` | 490 of 490 |
-| Legacy, C++17, Clang 23 | `cista-test` | 488 of 488 |
+| Legacy, C++17, under valgrind | `cista-test` | 523 of 523, no errors or leaks |
+| Legacy, C++23 | `cista-test-23` | 525 of 525 |
+| Legacy, C++17, GCC 13 | `cista-test` | 523 of 523 |
+| Legacy, C++17, Clang 23 | `cista-test` | 523 of 523 |
+| Legacy, C++17, GCC 13, 32 bits ² | `cista-test` | 523 of 523 |
+| | `cista-test`, `CISTA_64BIT_OFFSET` | 475 of 475 |
 
 ¹ The other 10, the `graph` tests, compare with checksums of WYHASH. They fail in the
 same way on upstream's `master` with this setting. CI leaves them out of its run with
 FNV1A. The tests do not compile with XXH3 there, nor here.
+
+² Built with `-m32 -malign-double`, and run with QEMU. MSVC, which CI uses for 32 bits, aligns
+64-bit numbers like this.
 
 The totals differ because some tests exist only for certain backends.
 
@@ -984,6 +1138,18 @@ programs run at once, give each its own directory; otherwise the file tests can 
   They keep the byte order of the machine that wrote the buffer. Buffers with such
   values are not portable between machines with different byte orders, and loading
   notices at most a number of bits that does not fit.
+- **Buffers in another order.** The prediction of section 10.4 assumes the order of
+  `serialize()`. A valid buffer that something else has written, or whose blocks have been
+  moved, is loaded correctly, but takes up to 1.7 times as long as without the
+  prediction.
+- **Techniques for one platform.** The prediction needs 64-bit addresses, converting whole
+  structs an x86-64 processor with AVX2, the cache for files a POSIX system, and pages of
+  2 MB Linux.
+- **Alignment above 16.** Memory blocks with such an alignment lose it if the buffer moves
+  while it grows. Then loading fails with "ptr alignment". The engine avoids this when it
+  saves directly to a new buffer, which gets its final size at once (section 10.4). An
+  object that has such an alignment itself starts where the buffer starts, so it needs a
+  buffer with this alignment, which the one that `serialize()` returns only has by chance.
 - **Deleted entries of an `mm_rtree`** stay in its file until their place is used again
   or their whole node is freed, because its nodes are used directly in the file and are
   never saved. The baseline does not clear freed nodes, either.
@@ -1018,8 +1184,14 @@ Paths are relative to `include/cista/`.
 | `engine/overload_tags.h` | Return types of Cista's own functions |
 | `engine/overload_query.h` | Which function a call picks, and whether there is any for a type |
 | `engine/container_model.h` | One description per container |
-| `engine/save_analysis.h` | What saving may skip, type-graph search, error messages |
+| `engine/save_analysis.h` | What saving may skip, the walk through the type graph, error messages |
 | `engine/load_analysis.h` | What loading may skip |
+| `engine/memory_target.h` | Saving directly to memory |
+| `engine/prefetch.h` | Loading scattered blocks ahead |
+| `engine/predict.h` | Predicting where the blocks are |
+| `engine/byte_order.h` | Converting whole structs to another byte order |
+| `engine/pointer_table.h` | Resolving non-owning pointers at the end |
+| `engine/ctrl_bytes.h` | The control bytes of hash tables, eight at a time |
 | `engine/padding.h` | Padding of `cista_members()` types |
 | `engine/byte_range.h` | A range of bytes in an object |
 | `type_hash/type_hash.h` | Hash rules, evaluation at compile time and run time |
@@ -1028,8 +1200,10 @@ Paths are relative to `include/cista/`.
 | `equal_to.h`, `hashing.h` | Comparing and hashing values, bitwise equality |
 | `mode.h` | The modes, `WITH_SCHEMA_HASH` and `ZERO_PADDING` included |
 | `targets/buf.h` | Writing to a buffer |
+| `targets/file.h` | Writing to a file, and its cache |
+| `huge_pages.h` | Asking Linux for pages of 2 MB |
 | `serialization.h` | Public functions, contexts, and the code that runs |
-| `attributes.h` | `CISTA_COLD` |
+| `attributes.h` | `CISTA_COLD`, `CISTA_INDETERMINATE` |
 
 Outside of it: `tools/to_tuple_generator` generates `to_tuple.h`, `tools/bench` has the
 benchmarks, and `tools/fuzz/replay_main.cc` is the replay driver of the fuzz targets.
@@ -1049,6 +1223,7 @@ Why the implementation looks the way it does. You do not need this section to us
 | [P3491](https://wg21.link/P3491) | `define_static_string` | names and messages |
 | [P2741](https://wg21.link/P2741) | Computed `static_assert` messages | errors with a member path |
 | [P1061](https://wg21.link/P1061) | Structured bindings that introduce a pack | the binding-pack backend |
+| [P2795](https://wg21.link/P2795) | `[[indeterminate]]` | large local variables: C++26 fills them with a fixed value first otherwise |
 
 C++26 cannot generate functions. `define_aggregate` generates types only, and schema
 evolution uses it for old layouts.
@@ -1076,6 +1251,8 @@ analyses.
 | Direct loops over members, verbatim analysis | not in principle: a pack has the member types, but no private members and no bases with data |
 | Pointer elision | in practice: it searches a type graph that can have cycles, which is hard to write with templates |
 | Padding and bitwise equality at compile time | yes: the offsets of members are not constants otherwise |
+| Saving directly to memory, loading ahead, prediction, one pass instead of two | in practice: they rely on the analyses, and must know that no function of yours takes part |
+| Converting whole structs | yes: the offsets of members are not constants otherwise |
 | Names, annotations, private members, bases with data | yes |
 | Type hash as a constant | no: it needs GCC 12 or newer, in any language mode (section 9.4) |
 | Detection of `type_hash` overloads and of types that nothing can load | no: every build has it |
@@ -1097,6 +1274,10 @@ reflection, too.
 | `CISTA_PRINTABLE` prints no names | Its output must not depend on the build |
 | `buf::write(pos, value)` still checks bounds | Leaving the check out would change the interface that user-written targets implement |
 | `cista_member_offset` still uses `offsetof` | It also names nested members (`h_.ptr_`), which a reflection cannot. Constant offsets from reflection are not faster |
+| Set the private end pointer of `std::vector` | There is no other way to write to its memory without setting it to 0 first, which takes as long as the copy. `serialize()` returns a `std::vector`, so another type would break existing code |
+| The prediction runs the checks of the containers | A list of expected addresses would be a second description of each container. Only `vector`, `string` and `unique_ptr` have their own short conditions |
+| The cache for files has 4 MB, not the whole file | Saving to a file must not need as much memory as saving to a buffer |
+| No threads | Copying is limited by the memory, not by the processor |
 
 ### 15.5 Risks
 
