@@ -1481,9 +1481,8 @@ void serialize(Target& t, T& value) {
   constexpr auto const track_pointers =
       detail::may_reach_raw_ptr_v<tracking_context, decay_t<T>>;
 #if CISTA_HAS_REFLECTION
-  // A type without a serializer counts as "may reach a pointer", so the other
-  // types need no search for one.
-  if constexpr (track_pointers) {
+  // Only then can there be a type without a serializer.
+  if constexpr (!detail::saved_by_cista_v<tracking_context, decay_t<T>>) {
     constexpr auto const error =
         detail::serializer_error_v<tracking_context, decay_t<T>>;
     static_assert(error.empty(), error);

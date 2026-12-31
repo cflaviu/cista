@@ -380,36 +380,134 @@ consteval std::vector<std::meta::info> nested_types(std::meta::info const t) {
   return r;
 }
 
-struct type_search {
-  consteval node_kind classify(std::meta::info const t) const {
-    using namespace std::meta;
-    if (is_pointer_type(t)) {
-      return node_kind::pointer;
-    }
-    if (is_scalar_type(t)) {
-      // Users can overload the functions for numbers and enums, too.
-      return meta_bool(is_known_, ctx_, t) ? node_kind::value
-                                           : node_kind::opaque;
-    }
-    if (is_array_type(t)) {
-      return node_kind::nested;
-    }
-    if (is_reference_type(t) || !is_complete_type(t)) {
-      return node_kind::opaque;
-    }
-    if (has_template_arguments(t) && template_of(t) == ^^offset_ptr) {
-      return node_kind::pointer;
-    }
-    if (!meta_bool(is_known_, ctx_, t)) {
-      return node_kind::opaque;
-    }
-    if (is_union_type(t)) {
-      return node_kind::value;
-    }
-    return meta_bool(^^has_nested_types_v, t) ? node_kind::nested
-                                              : node_kind::unknown;
+// `is_known` names a variable template <Ctx, T>: true if only Cista's own
+// functions handle T in this context.
+consteval node_kind classify(std::meta::info const is_known,
+                             std::meta::info const ctx,
+                             std::meta::info const t) {
+  using namespace std::meta;
+  if (is_pointer_type(t)) {
+    return node_kind::pointer;
+  }
+  if (is_scalar_type(t)) {
+    // Users can overload the functions for numbers and enums, too.
+    return meta_bool(is_known, ctx, t) ? node_kind::value : node_kind::opaque;
+  }
+  if (is_array_type(t)) {
+    return node_kind::nested;
+  }
+  if (is_reference_type(t) || !is_complete_type(t)) {
+    return node_kind::opaque;
+  }
+  if (has_template_arguments(t) && template_of(t) == ^^offset_ptr) {
+    return node_kind::pointer;
+  }
+  if (!meta_bool(is_known, ctx, t)) {
+    return node_kind::opaque;
+  }
+  if (is_union_type(t)) {
+    return node_kind::value;
+  }
+  return meta_bool(^^has_nested_types_v, t) ? node_kind::nested
+                                            : node_kind::unknown;
+}
+
+// What there is among all types that are serialized with a T.
+struct graph_facts {
+  consteval graph_facts& operator|=(graph_facts const& o) {
+    unknown_ |= o.unknown_;
+    pointer_ |= o.pointer_;
+    raw_pointer_ |= o.raw_pointer_;
+    block_ |= o.block_;
+    raw_block_ |= o.raw_block_;
+    consistency_check_ |= o.consistency_check_;
+    return *this;
   }
 
+  // A function of the user, or a type that Cista cannot read: could contain or
+  // do anything. The other answers are not complete then.
+  bool unknown_{false};
+  bool pointer_{false};  // a non-owning pointer ...
+  bool raw_pointer_{false};  // ... that loading has to convert
+  bool block_{false};  // a container that points to a block of memory ...
+  bool raw_block_{false};  // ... with a raw pointer
+  bool consistency_check_{false};
+};
+
+// What a type adds to the facts, without the types that it contains.
+struct graph_node {
+  graph_facts facts_;
+  bool is_nested_;  // see nested_types
+};
+
+consteval graph_node make_node(std::meta::info const is_known,
+                               std::meta::info const ctx,
+                               std::meta::info const t) {
+  using namespace std::meta;
+  auto const kind = classify(is_known, ctx, t);
+  auto f = graph_facts{};
+  if (is_unknown(kind)) {
+    f.unknown_ = true;
+  } else if (kind == node_kind::pointer) {
+    f.pointer_ = true;
+    f.raw_pointer_ = is_pointer_type(t);
+  } else if (kind == node_kind::nested && is_class_type(t)) {
+    if (meta_bool(^^has_container_model_v, t)) {
+      f.block_ = meta_bool(^^points_to_block_v, t);
+      f.raw_block_ = meta_bool(^^has_raw_block_pointer_v, t);
+    }
+    f.consistency_check_ = meta_bool(^^has_consistency_check_v, t);
+  }
+  return {f, kind == node_kind::nested};
+}
+
+// One walk through the types answers all questions, because it is the walk that
+// costs compile time. `node` names a variable template <Ctx, T>: make_node is
+// evaluated once per type, however many types contain it.
+//
+// Call it only as the whole initializer of a variable template: as a part of a
+// larger expression, GCC 16 evaluates it up to twice, even if the rest of the
+// expression makes the answer unnecessary.
+consteval graph_facts find_facts(std::meta::info const node,
+                                 std::meta::info const ctx,
+                                 std::meta::info const t) {
+  using namespace std::meta;
+  auto r = graph_facts{};
+  auto types = std::vector{remove_cv(dealias(t))};
+  // (std::ranges::contains takes much longer to evaluate.)
+  auto const is_new = [&](info const x) {
+    for (auto const y : types) {
+      if (x == y) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (auto i = std::size_t{0U}; i != types.size() && !r.unknown_; ++i) {
+    auto const x = types[i];
+    auto const n = extract<graph_node>(substitute(node, std::array{ctx, x}));
+    r |= n.facts_;
+    if (n.is_nested_) {
+      for (auto const child : nested_types(x)) {
+        if (auto const c = remove_cv(dealias(child)); is_new(c)) {
+          types.push_back(c);
+        }
+      }
+    }
+  }
+  return r;
+}
+
+template <typename Ctx, typename T>
+inline constexpr auto save_node_v =
+    make_node(^^is_known_serialize_v, ^^Ctx, ^^T);
+
+template <typename Ctx, typename T>
+inline constexpr auto save_facts_v = find_facts(^^save_node_v, ^^Ctx, ^^T);
+
+// ---- For the messages: the way to a type that Cista cannot read and that no
+// function of the user handles.
+struct type_search {
   // An aggregate that is only unknown because it does not have standard layout:
   // the member that is to blame makes a better answer than the aggregate.
   static consteval bool is_spoiled_by_member(node_kind const kind,
@@ -418,15 +516,15 @@ struct type_search {
            !std::meta::is_standard_layout_type(t);
   }
 
-  // Depth first. Returns the types on the way from the first match (front) to
-  // t (back), or nothing.
+  // Depth first. Returns the types on the way from the first such type (front)
+  // to t (back), or nothing.
   consteval std::vector<std::meta::info> find(std::meta::info t) {
     t = std::meta::remove_cv(std::meta::dealias(t));
     if (std::ranges::contains(seen_, t)) {
       return {};  // already on the walk: cycles terminate
     }
     seen_.push_back(t);
-    auto const kind = classify(t);
+    auto const kind = classify(is_known_, ctx_, t);
     if (kind == node_kind::nested || is_spoiled_by_member(kind, t)) {
       for (auto const child : nested_types(t)) {
         if (auto path = find(child); !path.empty()) {
@@ -435,38 +533,29 @@ struct type_search {
         }
       }
     }
-    return matches_(kind, t) ? std::vector{t} : std::vector<std::meta::info>{};
+    return kind == node_kind::unknown ? std::vector{t}
+                                      : std::vector<std::meta::info>{};
   }
 
-  // `is_known` names a variable template <Ctx, T>: true if only Cista's own
-  // functions handle T in this context.
   std::meta::info is_known_;
   std::meta::info ctx_;
-  bool (*matches_)(node_kind, std::meta::info);
   std::vector<std::meta::info> seen_{};
 };
 
 // ---- Pointer reachability: can serializing T ever reach a
 // non-owning pointer? If not, nobody ever reads the offsets_ and
 // vector_ranges_ maps of the context, so filling them is compiled out.
-consteval bool may_reach_raw_ptr(std::meta::info const is_known,
-                                 std::meta::info const ctx,
-                                 std::meta::info const t) {
-  return !type_search{is_known, ctx,
-                      [](node_kind const k, std::meta::info) {
-                        return k == node_kind::pointer || is_unknown(k);
-                      }}
-              .find(t)
-              .empty();
-}
-
 template <typename Ctx, typename T>
 inline constexpr bool may_reach_raw_ptr_v =
 #if defined(CISTA_NO_PTR_ELISION)
     true;
 #else
-    may_reach_raw_ptr(^^is_known_serialize_v, ^^Ctx, ^^T);
+    save_facts_v<Ctx, T>.unknown_ || save_facts_v<Ctx, T>.pointer_;
 #endif
+
+// True if no function of the user takes part in saving a T.
+template <typename Ctx, typename T>
+inline constexpr bool saved_by_cista_v = !save_facts_v<Ctx, T>.unknown_;
 
 // ---- Diagnostics: the member path to a type that cannot be
 // serialized, for example `graph::edges[]::f`.
@@ -502,16 +591,12 @@ consteval std::string path_step(std::meta::info const parent,
   return "<" + number_str(i) + ">";
 }
 
-consteval bool has_no_serializer(node_kind const k, std::meta::info) {
-  return k == node_kind::unknown;
-}
-
 // Empty, or the message for a t that contains a type that Cista cannot read and
 // that no function of the user handles: where the type is, then the problem.
 consteval std::string_view unreadable_type_error(
     std::meta::info const is_known, std::meta::info const ctx,
     std::meta::info const t, std::string_view const problem) {
-  auto const path = type_search{is_known, ctx, &has_no_serializer}.find(t);
+  auto const path = type_search{is_known, ctx}.find(t);
   if (path.empty()) {
     return {};
   }
