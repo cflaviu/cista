@@ -18,6 +18,7 @@
 #include <memory>
 #include <utility>
 
+#include "cista/attributes.h"
 #include "cista/buffer.h"
 #include "cista/checksum.h"
 #include "cista/chunk.h"
@@ -116,7 +117,7 @@ struct file {
 
   std::uint64_t checksum(offset_t const start = 0) const {
     auto c = BASE_HASH;
-    char buf[kChecksumBlockSize];
+    CISTA_INDETERMINATE char buf[kChecksumBlockSize];
     chunk(kChecksumBlockSize, size_ - static_cast<std::size_t>(start),
           [&](auto const from, auto const size) {
             OVERLAPPED overlapped{};
@@ -491,7 +492,7 @@ struct file {
              "fseek error");
     }
     auto c = BASE_HASH;
-    char buf[kChecksumBlockSize];
+    CISTA_INDETERMINATE char buf[kChecksumBlockSize];
     chunk(kChecksumBlockSize, size_ - from, [&](auto const pos, auto const s) {
       // Not with fread() while caching: f_ would keep what it has read, and
       // content() would return it although the file has changed since then.
