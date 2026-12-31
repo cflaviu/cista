@@ -319,6 +319,20 @@ inline constexpr bool needs_second_pass_v =
     conversions_may_overwrite_v<Ctx, T>;
 #endif
 
+// True if a predicting_context can take the place of Ctx, and there would be no
+// second pass with DeepCtx. Not if a function of the user takes part, and not
+// if loading writes to the buffer: then it could not start again.
+template <typename Ctx, typename DeepCtx, typename T>
+inline constexpr bool can_predict_v =
+#if defined(CISTA_NO_PREDICTION)
+    false;
+#else
+    is_mode_disabled(Ctx::MODE, mode::UNCHECKED) &&
+    sizeof(std::uintptr_t) == sizeof(std::uint64_t) && !may_write_v<Ctx, T> &&
+    (is_mode_disabled(Ctx::MODE, mode::DEEP_CHECK) ||
+     !needs_second_pass_v<DeepCtx, T>);
+#endif
+
 // True if an ordered_context can take the place of Ctx for the first pass, and
 // could make the second one, with DeepCtx, unnecessary. Not if a function of
 // the user takes part in either of them: it could access other objects, which

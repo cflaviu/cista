@@ -30,6 +30,7 @@
 #include "cista/engine/memory_target.h"
 #include "cista/engine/overload_tags.h"
 #include "cista/engine/padding.h"
+#include "cista/engine/predict.h"
 #include "cista/engine/prefetch.h"
 #include "cista/engine/save_analysis.h"
 #include "cista/exception.h"
@@ -1746,6 +1747,10 @@ struct deserialization_context {
     claim(size);
   }
 
+  // See predicting_context.
+  void expect_gap(std::size_t) const {}
+  static constexpr bool has_failed() { return false; }
+
   // See ordered_context.
   bool is_in_order() const { return false; }
   void leave_order() const {}
@@ -2511,6 +2516,9 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_cstring<Ptr>> check_state(
     c.require(el->size() <= generic_cstring<Ptr>::short_length_limit,
               "cstring short length");
   }
+  if (c.has_failed()) {
+    return detail::overload_tag(el);
+  }
   c.require(el->data()[el->size()] == '\0', "cstring terminator");
   return detail::overload_tag(el);
 }
@@ -2721,9 +2729,14 @@ CISTA_FORCE_INLINE
     c.check_block(el->entries_, size);
     c.check_ptr(el->ctrl_, ctrl_size);
   } else {
-    // An empty table has a block for its control bytes.
+    // An empty table has a block for its control bytes: serialize() writes 16,
+    // and the table uses 1 + WIDTH of them.
     c.check_block(el->ctrl_, ctrl_size);
+    c.expect_gap(15U - Type::WIDTH);
     c.claim(entries_size);
+  }
+  if (c.has_failed()) {
+    return detail::overload_tag(el);
   }
   c.require(
       el->entries_ == nullptr ||
@@ -2793,9 +2806,9 @@ CISTA_FORCE_INLINE
   // Not with the iterators of the table: they follow the control bytes, which
   // an entry of a crafted buffer could change.
   auto* const entries = ptr_cast(el->entries_);
-  detail::for_each_full<true>(ptr_cast(el->ctrl_),
-                              static_cast<std::size_t>(el->capacity_),
-                              [&](std::size_t const i) { fn(entries + i); });
+  detail::for_each_full<!detail::is_predicting_v<Ctx>>(
+      ptr_cast(el->ctrl_), static_cast<std::size_t>(el->capacity_),
+      [&](std::size_t const i) { fn(entries + i); });
   return detail::overload_tag(el);
 }
 
@@ -2915,6 +2928,144 @@ void run_tasks(Ctx const& c, Tasks& tasks) {
   }
 }
 
+#if CISTA_HAS_REFLECTION
+
+// ---- Loading data that are where serialize() puts them: the same steps as
+// deserialize_checked() and deserialize_children() for a predicting_context,
+// but these functions return false if something is not as predicted.
+template <mode Mode, typename T>
+CISTA_FORCE_INLINE bool is_as_predicted(predicting_context<Mode> const& c,
+                                        T* el);
+
+// The same as a function that the compiler does not have to inline.
+template <mode Mode, typename T>
+bool is_as_predicted_out_of_line(predicting_context<Mode> const& c, T* el) {
+  return is_as_predicted(c, el);
+}
+
+template <mode Mode, typename T>
+CISTA_FORCE_INLINE bool are_children_as_predicted(
+    predicting_context<Mode> const& c, T* el) {
+  using Ctx = deserialization_context<Mode>;
+  if constexpr (is_generic_recurse_v<Ctx, T> && !is_indexed_v<T> &&
+                is_reflected_aggregate_v<T>) {
+    template for (constexpr auto m : fields_v<T>) {
+      using Member = field_type_t<m>;
+      if constexpr (!des_verbatim_v<Ctx, Member>) {
+        if constexpr (is_wide_v<T> && std::is_class_v<Member>) {
+          if (!is_as_predicted_out_of_line(c, &(el->[:m:]))) {
+            return false;
+          }
+        } else {
+          if (!is_as_predicted(c, &(el->[:m:]))) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  } else if constexpr (is_vector_v<T>) {
+    for (auto& x : *el) {
+      if (!is_as_predicted(c, &x)) {
+        return false;
+      }
+    }
+    return true;
+  } else {
+    auto r = true;
+    recurse(c, el, [&](auto* child) CISTA_LAMBDA_INLINE {
+      if constexpr (!des_verbatim_v<Ctx,
+                                    std::remove_pointer_t<decltype(child)>>) {
+        if constexpr (!des_children_checked_v<Ctx, T>) {
+          c.check_ptr(child);
+        }
+        r = r && !c.has_failed() && is_as_predicted(c, child);
+      }
+    });
+    return r;
+  }
+}
+
+// The children of a container that can contain itself. Not forced inline: a
+// recursion cannot be.
+template <mode Mode, typename T>
+bool are_elements_as_predicted(predicting_context<Mode> const& c, T* el) {
+  auto const copy = c;  // The compiler can keep a copy in registers.
+  ++copy.depth_;
+  // At this depth, deserialize_checked() changes the order.
+  auto const r = copy.depth_ <= deserialization_context<Mode>::kMaxDepth &&
+                 are_children_as_predicted(copy, el);
+  c.next_ = copy.next_;
+  return r;
+}
+
+template <mode Mode, typename T>
+CISTA_FORCE_INLINE bool is_as_predicted(predicting_context<Mode> const& c,
+                                        T* el) {
+  using Ctx = deserialization_context<Mode>;
+  using Type = decay_t<T>;
+  if constexpr (des_verbatim_v<Ctx, Type>) {
+    return true;
+  } else if constexpr (std::is_array_v<Type>) {
+    for (auto& entry : *el) {
+      if (!is_as_predicted(c, &entry)) {
+        return false;
+      }
+    }
+    return true;
+  } else {
+    if constexpr (picked_check_state_v<Ctx, Type> == picked::container &&
+                  requires { has_predicted_state(c, el); }) {
+      if (!has_predicted_state(c, el)) {
+        return false;
+      }
+    } else {
+      check_state(c, el);
+    }
+    if constexpr (des_enum_type_checks_v<Ctx, Type>) {
+      using value_t = enum_value<Type>;
+      check_enum<enum_type_checks_v<typename value_t::type>>(c,
+                                                             value_t::get(*el));
+    }
+    if (c.has_failed()) {
+      return false;
+    }
+    if constexpr (skips_children<Ctx, Type>()) {
+      // Nothing to do.
+    } else if constexpr (can_contain_itself<Type>::value) {
+      if (!are_elements_as_predicted(c, el)) {
+        return false;
+      }
+    } else {
+      if (!are_children_as_predicted(c, el)) {
+        return false;
+      }
+    }
+    if constexpr (des_enum_member_checks_v<Ctx, Type>) {
+      check_enum_members(c, *el);
+    }
+    if constexpr (des_skipped_member_checks<Ctx, Type>()) {
+      check_skipped_members(c, *el);
+    }
+    if constexpr (has_consistency_check_v<Type>) {
+      if (!c.has_failed()) {
+        c.require(el->cista_is_consistent(), "inconsistent container");
+      }
+    }
+    return !c.has_failed();
+  }
+}
+
+template <mode Mode, typename T>
+bool is_root_as_predicted(std::uint8_t const* from, std::uint8_t const* to,
+                          T* el) {
+  auto const c = predicting_context<Mode>{from, to, el};
+  c.check_ptr(el);
+  return !c.has_failed() && is_as_predicted(c, el);
+}
+
+#endif
+
 template <typename Ctx, typename T>
 void deserialize_all(Ctx const& c, T* el) {
   deserialize(c, el);
@@ -2940,10 +3091,19 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
     check<T, Mode>(from, to);
     auto const el = reinterpret_cast<T*>(from + root_start<T>(Mode));
 
+    using deep_context = deep_check_context<Mode | mode::_PHASE_II>;
+#if CISTA_HAS_REFLECTION
+    if constexpr (detail::can_predict_v<deserialization_context<Mode>,
+                                        deep_context, decay_t<T>>) {
+      if (detail::is_root_as_predicted<Mode>(from, to, el)) {
+        return el;
+      }
+    }
+#endif
+
     // Also without DEEP_CHECK, there is a second pass if the first one has
     // converted something: that can change what it has already checked, unless
     // the blocks are in order.
-    using deep_context = deep_check_context<Mode | mode::_PHASE_II>;
     if constexpr (detail::can_follow_order_v<deserialization_context<Mode>,
                                              deep_context, decay_t<T>>) {
       detail::ordered_context<Mode> c{from, to, el};
