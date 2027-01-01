@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <vector>
@@ -47,6 +48,12 @@ struct two_types {
   data::ptr<numbers> first_;
   data::ptr<name> second_;
   data::ptr<numbers> third_;
+};
+
+struct many_targets {
+  data::vector<numbers> targets_;
+  data::vector<data::ptr<numbers>> as_numbers_;
+  data::vector<data::ptr<name>> as_names_;
 };
 
 struct node {
@@ -154,6 +161,46 @@ TEST_CASE("DEEP_CHECK: a target is checked for every type") {
   CHECK(!is_accepted<two_types, mode::DEEP_CHECK>(buf));
   r->first_.offset_ = cista::NULLPTR_OFFSET;
   CHECK(!is_accepted<two_types, mode::DEEP_CHECK>(buf));
+}
+
+// The first targets are remembered in another way than the following ones.
+TEST_CASE("DEEP_CHECK: many targets, each one for two types") {
+  constexpr auto const kTargets = 4'000U;
+  constexpr auto const kPointers = 3U * kTargets;
+
+  auto x = many_targets{};
+  x.targets_.resize(kTargets);
+  for (auto& t : x.targets_) {
+    auto const empty = name{};
+    std::memcpy(static_cast<void*>(&t), &empty, sizeof(t));
+  }
+  x.as_numbers_.resize(kPointers);
+  x.as_names_.resize(kPointers);
+  auto buf = cista::serialize(x);
+  auto* const r = cista::deserialize<many_targets>(buf);
+  // Every target three times, in no particular order.
+  auto const target = [&](unsigned const i) {
+    return &r->targets_[(i * 7'919U) % kTargets];
+  };
+  for (auto i = 0U; i != kPointers; ++i) {
+    point_to<mode::NONE>(r->as_numbers_[i], target(i));
+    point_to<mode::NONE>(r->as_names_[i], target(i));
+  }
+  CHECK(is_accepted<many_targets, mode::DEEP_CHECK>(buf));
+
+  // These bytes are two valid numbers, but not a valid string.
+  for (auto const i : {0U, 1U, 40U, 1'000U, kTargets - 1U}) {
+    CAPTURE(i);
+    auto invalid = buf;
+    auto* const as_name = reinterpret_cast<name*>(
+        invalid.data() +
+        (reinterpret_cast<std::uint8_t*>(target(i)) - buf.data()));
+    as_name->value_.h_.is_short_ = false;
+    as_name->value_.h_.size_ = 5U;
+    as_name->value_.h_.ptr_.offset_ = 1'000'000;
+    CHECK(is_accepted<many_targets, mode::NONE>(invalid));
+    CHECK(!is_accepted<many_targets, mode::DEEP_CHECK>(invalid));
+  }
 }
 
 // UNCHECKED: a target can be anywhere, also outside of the buffer. But the
