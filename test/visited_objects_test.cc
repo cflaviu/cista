@@ -65,14 +65,14 @@ TEST_CASE("visited objects agree with a set of pairs") {
       for (auto i = 0U; i != 6'000U; ++i) {
         // Also in front of the buffer and behind it, aligned or not.
         auto const address = from - 64U + rand(size + 128U);
-        auto const near = from + size - 8U + rand(16U);
+        auto const near_end = from + size - 8U + rand(16U);
         n_wrong += v.add<std::uint64_t>(address) ? 0U : 1U;
         n_wrong +=
             v.add<std::uint64_t>(address & ~std::uintptr_t{7U}) ? 0U : 1U;
         n_wrong += v.add<std::uint64_t*>(address) ? 0U : 1U;
         n_wrong += v.add<wide>(address & ~std::uintptr_t{15U}) ? 0U : 1U;
         n_wrong += v.add<char>(address) ? 0U : 1U;
-        n_wrong += v.add<char>(near) ? 0U : 1U;
+        n_wrong += v.add<char>(near_end) ? 0U : 1U;
       }
       CHECK(n_wrong == 0U);
     }
