@@ -1099,17 +1099,17 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_string<Ptr>> serialize(
   }
 
   auto const start =
-      (origin->h_.ptr_ == nullptr || origin->empty())
+      (origin->h_.ptr_ == nullptr || origin->h_.size_ == 0U)
           ? NULLPTR_OFFSET
           // Aligned for the character type: before, wide characters could
           // land on an odd offset and the buffer failed the alignment check
           // on load. (No change for char: alignment 1.)
-          : c.write(origin->data(), origin->size() * sizeof(CharT),
+          : c.write(origin->data(), origin->h_.size_ * sizeof(CharT),
                     std::alignment_of_v<CharT>);
   if constexpr (sizeof(CharT) > 1U &&
                 endian_conversion_necessary<Ctx::MODE>()) {
     if (start != NULLPTR_OFFSET) {
-      detail::write_converted(c, start, origin->data(), origin->size());
+      detail::write_converted(c, start, origin->data(), origin->h_.size_);
     }
   }
   auto const ptr_offset = convert_endian<Ctx::MODE>(
