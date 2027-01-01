@@ -504,11 +504,15 @@ edges lead to earlier nodes.
 
 - **Fixed:** with `WITH_INTEGRITY`, a full disk ended the program instead of throwing an
   exception, because `serialization_context::checksum()` was `noexcept`.
-- **Not fixed:** `cista::offset::vector` and `cista::raw::vector` get their memory from
-  `malloc()`. Elements with an alignment of more than 16 are not aligned in the object, only in
-  the buffer. Cista++ has the same problem.
-- **Not fixed:** on Windows, `cista::file` throws an exception if it has to fill a gap of 16 bytes
-  or more, which an alignment of 32 or more can need. Cista++ has the same problem.
+- **Fixed after phase 3:** `cista::offset::vector` and `cista::raw::vector` got their memory from
+  `malloc()`. Elements with an alignment of more than 16 were not aligned in the object, only in
+  the buffer. Now such vectors use aligned memory, and all others still use `malloc()`. With
+  libc++, hash tables had the same problem, because `CISTA_ALIGNED_ALLOC` was `malloc()` there.
+  Saved bytes, type hashes and, with GCC, the machine code of the benchmarks have not changed.
+  Cista++ still has the problem.
+- **Fixed after phase 3:** on Windows, `cista::file` threw an exception if it had to fill a gap of
+  16 bytes or more, which an alignment of 32 or more can need. Now it fills gaps of any size.
+  Cista++ still has the problem.
 
 **What made measurements wrong:**
 
@@ -518,6 +522,9 @@ edges lead to earlier nodes.
   source modulo 4096. So the same program can be fast or slow, depending on what `malloc()` returns.
 - At `-O3`, a larger function in `file.h` made operations slower that have nothing to do with it,
   because GCC limits how much it inlines. Paths that are rarely used are now out of line.
+- The instructions of `indexed-vectors-in-turns save` depend on the addresses of the heap: the same
+  C++17 program needed 114 to 121 million. With `setarch -R`, which turns off random addresses, they
+  stay the same.
 
 **Tests:** new cases for large arrays at any position, for files that are larger than the cache,
 for a disk that is full at any point, and for mappings with other content, with and without unused
@@ -525,7 +532,8 @@ space. Deliberate mistakes in each step showed that the tests notice all that ch
 limit.
 
 **Not tested:** MSVC and 32 bits, which are only in the CI. On Windows, a file has no cache, so only
-step 2 changes something there.
+step 2 changes something there. The two fixes after phase 3 were tested on Linux, with replacements
+for the Windows functions and for the allocator of MSVC. The CI has not confirmed them yet.
 
 ### Phase 4: Hash tables
 

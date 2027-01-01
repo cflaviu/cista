@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "cista/aligned_alloc.h"
 #include "cista/allocator.h"
 #include "cista/construct.h"
 #include "cista/containers/ptr.h"
@@ -124,7 +125,7 @@ struct basic_vector {
       el.~T();
     }
 
-    std::free(el_);  // NOLINT
+    detail::free_for<T>(el_);
     reset();
   }
 
@@ -429,7 +430,8 @@ struct basic_vector {
     }
     auto num_bytes = static_cast<std::size_t>(next_size) * sizeof(T);
     auto mem = std::unique_ptr<void, void (*)(void*)>{
-        std::malloc(num_bytes), [](void* p) { std::free(p); }};  // NOLINT
+        detail::allocate_for<T>(num_bytes),
+        [](void* p) { detail::free_for<T>(p); }};
     if (mem == nullptr) {
       throw_exception(std::bad_alloc());
     }
@@ -459,7 +461,7 @@ struct basic_vector {
     auto free_me = el_;
     el_ = static_cast<T*>(mem.release());
     if (self_allocated_) {
-      std::free(free_me);  // NOLINT
+      detail::free_for<T>(free_me);
     }
 
     self_allocated_ = true;
