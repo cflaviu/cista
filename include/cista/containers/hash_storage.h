@@ -52,6 +52,7 @@ struct hash_storage {
   using h2_t = std::uint8_t;
   static constexpr size_type const WIDTH = 8U;
   static constexpr std::size_t const ALIGNMENT = alignof(T);
+  static constexpr std::size_t const MIN_LARGE_BLOCK = 4U * 1024U * 1024U;
 
   template <typename Key>
   hash_t compute_hash(Key const& k) {
@@ -451,7 +452,11 @@ struct hash_storage {
     }
     // With deleted slots, the table can be large enough already.
     auto const needed = capacity_for(n);
-    resize(needed > capacity_ ? needed : capacity_);
+    if (needed > capacity_ || capacity_ < WIDTH) {
+      resize(needed > capacity_ ? needed : capacity_);
+    } else {
+      drop_deleted();
+    }
   }
 
   // --- erase()
@@ -636,7 +641,60 @@ struct hash_storage {
   }
 
   CISTA_NEVER_INLINE void rehash_and_grow_if_necessary() {
-    resize(capacity_ == 0U ? 1U : capacity_ * 2U + 1U);
+    // If enough of the slots are only deleted, they can be used again. A table
+    // in the cache is faster if it grows: most entries are then found at once.
+    if (capacity_ > WIDTH && block_size(capacity_) >= MIN_LARGE_BLOCK &&
+        size_ <= capacity_ / 8U * 5U) {
+      drop_deleted();
+    } else {
+      resize(capacity_ == 0U ? 1U : capacity_ * 2U + 1U);
+    }
+  }
+
+  // Makes deleted slots free, without other memory. Entries move to where they
+  // would be in a new table of this size, at least WIDTH slots.
+  void drop_deleted() {
+    auto* const entries = ptr_cast(entries_);
+    auto* const ctrl = ptr_cast(ctrl_);
+
+    // DELETED now means: the entry in this slot has to be looked at.
+    for (size_type i = 0U; i != capacity_ + 1U; i += WIDTH) {
+      auto x = group_t{};
+      std::memcpy(&x, ctrl + i, WIDTH);
+      auto const not_full = x & group::MSBS;
+      x = (~not_full + (not_full >> 7U)) & ~group::LSBS;
+      std::memcpy(ctrl + i, &x, WIDTH);
+    }
+    std::memcpy(ctrl + capacity_ + 1U, ctrl, WIDTH);
+    ctrl[capacity_] = END;
+
+    for (size_type i = 0U; i != capacity_; ++i) {
+      while (is_deleted(ctrl[i])) {
+        auto const hash = compute_hash(GetKey()(entries[i]));
+        auto const target = find_first_non_full(hash).offset_;
+        auto const group_of = [&](size_type const slot) {
+          return ((slot - h1(hash)) & capacity_) / WIDTH;
+        };
+        if (group_of(target) == group_of(i)) {
+          // A search looks at all slots of a group at once.
+          set_ctrl(i, h2(hash));
+        } else if (is_empty(ctrl[target])) {
+          new (entries + target) T(std::move(entries[i]));
+          entries[i].~T();
+          set_ctrl(target, h2(hash));
+          set_ctrl(i, static_cast<h2_t>(EMPTY));
+        } else {
+          // Look at the other entry next, which is in slot i now.
+          auto tmp = T(std::move(entries[target]));
+          entries[target].~T();
+          new (entries + target) T(std::move(entries[i]));
+          entries[i].~T();
+          new (entries + i) T(std::move(tmp));
+          set_ctrl(target, h2(hash));
+        }
+      }
+    }
+    reset_growth_left();
   }
 
   // For a table without memory.
