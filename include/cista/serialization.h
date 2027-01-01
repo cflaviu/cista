@@ -145,9 +145,10 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
   static constexpr auto const MODE = Mode;
   static constexpr auto const TRACK_POINTERS = TrackPointers;
 
-  using in_native_order =
-      serialization_context<Target, Mode & ~mode::SERIALIZE_BIG_ENDIAN,
-                            TrackPointers>;
+  // The same without the modes that change the bytes of numbers and structs.
+  using copies_numbers = serialization_context<
+      Target, Mode & ~(mode::SERIALIZE_BIG_ENDIAN | mode::ZERO_PADDING),
+      TrackPointers>;
 
   explicit serialization_context(Target& t) : t_{t} {}
 
@@ -863,8 +864,9 @@ template <typename Ctx, typename T>
 void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t size,
                                  offset_t pos) {
 #if CISTA_HAS_REFLECTION
-  if constexpr (ser_only_reorders<Ctx, T>()) {
-    auto const n = convert_byte_order(c.t_.addr(pos), el, size);
+  if constexpr (ser_only_converts<Ctx, T>()) {
+    auto const n =
+        convert_elements<saved_byte_change_v<Ctx>>(c.t_.addr(pos), el, size);
     el += n;
     size -= n;
     pos += static_cast<offset_t>(n * serialized_size<T>());
@@ -2411,7 +2413,9 @@ CISTA_FORCE_INLINE void detail::deserialize_children(Ctx const& c, T* el) {
                        !detail::has_user_load_hooks_v<Ctx, Type>) {
     auto* const elements = ptr_cast(el->el_);
     auto const n = static_cast<std::size_t>(el->used_size_);
-    auto const n_done = detail::convert_byte_order(elements, elements, n);
+    auto const n_done =
+        detail::convert_elements<detail::byte_change::reverse_numbers>(
+            elements, elements, n);
     detail::deserialize_elements(c, elements + n_done, n - n_done);
 #endif
   } else {
