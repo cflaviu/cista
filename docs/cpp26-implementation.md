@@ -1025,6 +1025,25 @@ virtual machines do not offer. There, run every benchmark program through
 `tools/bench/count_instructions.py`, which counts with callgrind; the CI job does so.
 Or pass `--allow-missing-counts`: only the bytes are compared then.
 
+To find out if a change makes something slower, compare it with the version before, not with
+an older Cista. Build both with the same `runtime.cc` (new workloads can change how GCC
+inlines the others), and allow less: `--tolerance 0.01 --slack 2`. Two runs of the same
+program differ by less than 0.3%.
+
+`tools/bench/containers.cc` measures the containers in memory, without saving or loading:
+hash tables, strings, vectors, bit sets and the `rtree`. It prints the same columns, so
+`compare.py` can check it, too:
+
+```sh
+g++-16 -std=c++17 -O2 -DNDEBUG -Iinclude tools/bench/containers.cc -o "$tmp/containers"
+taskset -c 6 "$tmp/containers" > "$tmp/containers.txt"
+python3 tools/bench/compare.py --baseline tools/bench/baseline-containers-cxx17.txt \
+  "$tmp/containers.txt"
+```
+
+The CMake targets are `cista-bench-runtime` and `cista-bench-containers`, with `-26` for
+C++26.
+
 `tools/bench/wide_structs.py` measures compile time. Its default is `-O0`, and
 `--perf` needs the `perf` tool. The four rows of the table in section 11.2:
 
@@ -1049,8 +1068,14 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `crafted_buffer_test.cc` | Buffers with overlapping objects are rejected, and corrupted ones never cause an access outside the buffer |
 | `loadable_types_test.cc` | One function for a type is enough to load it, also a `serialize` for one target or mode only. The value of a `strong` is converted, checked and freed, unless you have a function for the `strong` type. What to do for a target that Cista does not know |
 | `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros |
-| `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know |
-| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly. Errors of a full disk are reported |
+| `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know. They do not depend on where the blocks are in memory |
+| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Errors of a full disk are reported |
+| `mmap_test.cc` | The file has its final size and content when the mapping is destroyed |
+| `deep_check_test.cc` | `DEEP_CHECK` checks targets that are next to each other, in the last byte, or at the same address with several types. With `UNCHECKED`, a target can be outside of the buffer |
+| `indexed_pointer_test.cc` | Pointers into many indexed vectors are found, whatever the order of their memory, and also if the element is saved a second time later |
+| `equality_test.cc` | `equal_to` and the operators of strings compare values, not memory: padding, NaN, -0.0, offset pointers, bytes behind the end of a string |
+| `hash_table_copy_test.cc` | A copied hash table is independent, has the same entries and the capacity of a new table with these entries |
+| `zero_padding_test.cc` | `ZERO_PADDING` clears every byte of padding and no other one |
 | `pointer_table_test.cc` | Pointers that are resolved at the end find the same objects as pointers that are resolved at once |
 | `ctrl_bytes_test.cc` | Reading eight control bytes at a time gives the same result as reading one, for every value at every position |
 | `prediction_test.cc` | Whatever is loaded with the prediction passes the usual checks, too: with every byte of several buffers changed. Valid buffers in another order are still loaded |
