@@ -70,9 +70,11 @@ struct mmap {
     }
   }
 
+  // Afterwards, every program sees the new content of the file. The system
+  // writes it to the disk later: call sync() before if it has to be there now,
+  // also after a power failure.
   ~mmap() {
     if (addr_ != nullptr) {
-      sync();
       unmap();
       size_ = used_size_;
       if (size_ != f_.size() && prot_ != protection::TMPFILE) {
@@ -141,6 +143,7 @@ struct mmap {
 #endif
   }
 
+  // Waits until the content is on the disk.
   void sync() {
     if ((prot_ == protection::WRITE || prot_ == protection::MODIFY) &&
         addr_ != nullptr) {

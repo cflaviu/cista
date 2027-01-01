@@ -269,7 +269,7 @@ workload make_file_workload(std::string name, std::function<void(T&)> init) {
                   false};
 }
 
-// Includes the destructor, which waits until the file is on the disk.
+// Includes the destructor, which gives the file its final size.
 template <typename T, cista::mode Mode>
 workload make_mmap_workload(std::string name, std::function<void(T&)> init) {
   constexpr auto const path = "cista-bench-runtime-mmap.bin";
