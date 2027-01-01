@@ -835,6 +835,10 @@ If they are close to it, another loop over a few elements takes longer than it s
 `serialize()` does not read anyway: no skipped members, and no containers that a function of
 yours saves.
 
+`CISTA_NO_PREFETCH` also turns off something that is only for builds without reflection and
+with GCC: loading a vector of structs of 64 to 256 bytes tells the processor about the element
+that comes 512 bytes later. Otherwise, the code of GCC can wait for each of them.
+
 **Predicting where the blocks are** (`engine/predict.h`). `serialize()` writes the memory
 blocks one after the other, in the order in which `deserialize()` visits them. So the
 loader knows where each block has to start. If every pointer agrees and no block ends

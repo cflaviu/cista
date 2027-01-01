@@ -2538,6 +2538,37 @@ CISTA_FORCE_INLINE
   return detail::overload_tag(el);
 }
 
+namespace detail {
+
+// True if loading a vector of T tells the processor which elements come next.
+//
+// Without reflection, every element is visited, although most of its members
+// need no work. GCC may arrange this loop so that it waits for each element.
+// Smaller ones share their cache lines, and for larger ones the processor sees
+// by itself what comes next. Not with raw pointers: then the elements are
+// changed, and this takes longer. The same is true for the code of Clang.
+template <typename T, typename Ptr>
+inline constexpr bool loads_elements_ahead_v =
+#if CISTA_HAS_REFLECTION || defined(CISTA_NO_PREFETCH) || \
+    !defined(__GNUC__) || defined(__clang__)
+    false;
+#else
+    sizeof(T) >= 64U && sizeof(T) <= 256U && !std::is_pointer_v<Ptr>;
+#endif
+
+template <typename T>
+CISTA_FORCE_INLINE void prefetch_behind(T const* const el) {
+#if defined(__GNUC__)
+  // Not a pointer: it can be behind the end of the buffer.
+  __builtin_prefetch(reinterpret_cast<void const*>(
+      reinterpret_cast<std::uintptr_t>(el) + 512U));
+#else
+  CISTA_UNUSED_PARAM(el)
+#endif
+}
+
+}  // namespace detail
+
 template <typename Ctx, typename T, template <typename> typename Ptr,
           bool Indexed, typename TemplateSizeType, typename Fn>
 CISTA_FORCE_INLINE
@@ -2545,6 +2576,9 @@ CISTA_FORCE_INLINE
     recurse(Ctx&, basic_vector<T, Ptr, Indexed, TemplateSizeType>* el,
             Fn&& fn) {
   for (auto& m : *el) {  // NOLINT(clang-analyzer-core.NullDereference)
+    if constexpr (detail::loads_elements_ahead_v<T, Ptr<T>>) {
+      detail::prefetch_behind(&m);
+    }
     fn(&m);
   }
   return detail::overload_tag(el);
