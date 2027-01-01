@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
 #include <new>
@@ -198,8 +199,10 @@ struct checker {
         auto m = map{};
         insert(m, 0U, n);
         erase(m, 0U, n - n_left);
+        auto const* const memory = cista::ptr_cast(m.entries_);
         m.reserve(n);
         CHECK(m.capacity() == filled.capacity());
+        CHECK(cista::ptr_cast(m.entries_) == memory);
         check_reserved(m, n - n_left, n, n);
       }
     }
@@ -253,6 +256,75 @@ struct fragile {
 };
 unsigned fragile::alive = 0U;
 unsigned fragile::max_alive = 0U;
+
+// So large that a table with 4,095 slots takes 4 MB.
+template <typename T>
+struct large {
+  T value_;
+  std::array<std::uint8_t, 1'100U> more_;
+};
+
+// What has to be true for every table, whatever has happened to it before.
+template <typename Map>
+bool is_consistent(Map const& m) {
+  auto n_full = 0U, n_deleted = 0U;
+  for (auto i = std::size_t{0U}; i != m.capacity(); ++i) {
+    n_full += Map::is_full(m.ctrl_[i]) ? 1U : 0U;
+    n_deleted += Map::is_deleted(m.ctrl_[i]) ? 1U : 0U;
+  }
+  for (auto i = std::size_t{0U}; i != Map::WIDTH; ++i) {
+    if (i < m.capacity() && m.ctrl_[m.capacity() + 1U + i] != m.ctrl_[i]) {
+      return false;
+    }
+  }
+  return m.ctrl_[m.capacity()] == Map::END && n_full == m.size() &&
+         m.growth_left_ + n_full + n_deleted ==
+             Map::capacity_to_growth(m.capacity());
+}
+
+// Random changes, compared with a std::unordered_map. Returns the largest
+// capacity.
+template <typename Map, typename MakeKey, typename MakeValue, typename IsValue>
+std::size_t change(Map& m, std::uint32_t const n_keys,
+                   std::uint32_t const n_live, std::uint32_t const n_changes,
+                   MakeKey&& make_key, MakeValue&& make_value,
+                   IsValue&& has_value) {
+  auto gen = std::mt19937{n_keys};
+  auto expected = std::unordered_map<std::uint32_t, std::uint32_t>{};
+  auto keys = std::vector<std::uint32_t>{};
+  auto max_capacity = std::size_t{0U};
+  auto const check = [&] {
+    REQUIRE(is_consistent(m));
+    REQUIRE(m.size() == expected.size());
+    for (auto const& [k, v] : expected) {
+      auto const it = m.find(make_key(k));
+      REQUIRE(it != m.end());
+      REQUIRE(has_value(it->second, v));
+    }
+  };
+  for (auto i = 0U; i != n_changes; ++i) {
+    if (keys.size() == n_live) {
+      auto& k = keys[static_cast<std::uint32_t>(gen()) % n_live];
+      REQUIRE(m.erase(make_key(k)) == 1U);
+      expected.erase(k);
+      k = keys.back();
+      keys.pop_back();
+    }
+    auto const k = static_cast<std::uint32_t>(gen()) % n_keys;
+    auto const is_new = expected.emplace(k, i).second;
+    REQUIRE(m.emplace(make_key(k), make_value(i)).second == is_new);
+    if (is_new) {
+      keys.push_back(k);
+    }
+    max_capacity =
+        std::max(max_capacity, static_cast<std::size_t>(m.capacity()));
+    if (i % (n_changes / 8U) == 0U) {
+      check();
+    }
+  }
+  check();
+  return max_capacity;
+}
 
 struct with_pointers {
   data::vector<data::unique_ptr<std::uint32_t>> targets_;
@@ -355,7 +427,7 @@ TEST_CASE("hash_map copy: entries stay in their slots") {
           cista::serialize<mode>(strings));
     CHECK(strings_copy == strings);
 
-    // A table that is too large, and one with deleted slots.
+    // A table that is too large.
     auto large = decltype(numbers){};
     large.reserve(5U * n);
     for (auto i = 0U; i != 4U * n; ++i) {
@@ -368,6 +440,88 @@ TEST_CASE("hash_map copy: entries stay in their slots") {
     CHECK(small.capacity() == numbers.capacity());
     CHECK(small.growth_left_ == numbers.growth_left_);
     CHECK(small == numbers);
+  }
+}
+
+// With deleted slots, a copy is a new table: as small as possible, and all free
+// slots can be used.
+TEST_CASE("hash_map copy: deleted slots are not copied") {
+  auto n_deleted = 0U;
+  for (auto const max : {6U, 14U, 28U, 56U, 112U, 448U}) {
+    for (auto n = 0U; n <= max; n += max < 100U ? 1U : 13U) {
+      CAPTURE(max);
+      CAPTURE(n);
+      auto m = data::hash_map<std::uint32_t, std::uint32_t>{};
+      for (auto i = 0U; i != max; ++i) {
+        m.emplace(i, i + 1U);
+      }
+      for (auto i = n; i != max; ++i) {
+        m.erase(i);
+      }
+      n_deleted += max - n - static_cast<unsigned>(m.growth_left_);
+
+      auto const copy = m;
+      CHECK(is_consistent(copy));
+      CHECK(copy == m);
+      CHECK(copy.capacity() == m.capacity_for(n));
+      CHECK(copy.growth_left_ == m.capacity_to_growth(copy.capacity()) - n);
+    }
+  }
+  CHECK(n_deleted > 1'000U);
+}
+
+// Loading does not check if a key is unique. A copy has each of them once.
+TEST_CASE("hash_map copy: a deserialized map with the same key twice") {
+  using map = data::hash_map<std::uint32_t, std::uint32_t>;
+  auto m = map{};
+  for (auto i = 0U; i != 20U; ++i) {
+    m.emplace(i, i);
+  }
+  auto buf = cista::serialize(m);
+  auto& loaded = *cista::deserialize<map>(buf);
+  loaded.find(7U)->first = 8U;
+  loaded.find(3U)->first = 4U;
+
+  auto const copy = loaded;
+  CHECK(is_consistent(copy));
+  CHECK(copy.size() == 18U);
+  for (auto i = 0U; i != 20U; ++i) {
+    CHECK((copy.find(i) == copy.end()) == (i == 7U || i == 3U));
+  }
+}
+
+// A buffer can contain any number of free slots that is not too high.
+TEST_CASE("hash_map reserve: a deserialized map with too few free slots") {
+  using map = data::hash_map<std::uint32_t, std::uint32_t>;
+  for (auto const n : {1U, 2U, 3U, 5U, 6U, 13U, 14U, 27U}) {
+    CAPTURE(n);
+    auto m = map{};
+    for (auto i = 0U; i != n; ++i) {
+      m.emplace(i, i);
+    }
+    m.erase(0U);
+    m.growth_left_ = 0U;
+    auto const max =
+        static_cast<std::uint32_t>(map::capacity_to_growth(m.capacity()));
+    for (auto const reserves : {true, false}) {
+      auto buf = cista::serialize(m);
+      auto& loaded = *cista::deserialize<map>(buf);
+      if (reserves) {
+        loaded.reserve(max);
+        CHECK(loaded.capacity() == m.capacity());
+        CHECK(loaded.growth_left_ == max - loaded.size());
+      }
+      for (auto i = n; i != 100U; ++i) {
+        CHECK(loaded.emplace(i, i).second);
+      }
+      CHECK(is_consistent(loaded));
+      CHECK(loaded.size() == 99U);
+      for (auto i = 1U; i != 100U; ++i) {
+        REQUIRE(loaded.find(i) != loaded.end());
+        CHECK(loaded.at(i) == i);
+      }
+      loaded.clear();
+    }
   }
 }
 
@@ -440,6 +594,151 @@ TEST_CASE("hash_map copy: the constructor of an entry throws an exception") {
     }
   }
   CHECK(fragile::alive == 0U);
+}
+
+// After any changes, the deleted slots are free again, in the same memory.
+TEST_CASE("hash_map: drop deleted slots") {
+  auto gen = std::mt19937{3U};
+  auto const random = [&](std::uint32_t const n) {
+    return static_cast<std::uint32_t>(gen()) % n;
+  };
+  auto n_deleted = 0U;
+  for (auto const max : {12U, 14U, 25U, 28U, 50U, 110U, 500U, 3'500U}) {
+    for (auto round = 0U; round != 20U; ++round) {
+      CAPTURE(max);
+      CAPTURE(round);
+      auto strings = data::hash_map<data::string, std::uint32_t>{};
+      auto numbers = data::hash_map<std::uint32_t, fragile>{};
+      auto expected = std::vector<std::uint32_t>{};
+      strings.reserve(max);
+      numbers.reserve(max);
+      auto const capacity = strings.capacity();
+      for (auto i = 0U; i != max; ++i) {
+        auto const k = 10'000U * round + i;
+        strings.emplace(data::string{text(k)}, k);
+        numbers.emplace(k, fragile{k});
+      }
+      auto const n_erase = random(4U);
+      for (auto i = 0U; i != max; ++i) {
+        auto const k = 10'000U * round + i;
+        if (random(4U) < n_erase) {
+          strings.erase(data::string{text(k)});
+          numbers.erase(k);
+        } else {
+          expected.push_back(k);
+        }
+      }
+      REQUIRE(is_consistent(strings));
+      n_deleted += static_cast<unsigned>(
+          decltype(strings)::capacity_to_growth(capacity) - strings.size() -
+          strings.growth_left_);
+
+      auto const* const memory = cista::ptr_cast(strings.entries_);
+      strings.drop_deleted();
+      numbers.drop_deleted();
+      for (auto const n_more : {0U, 3U}) {
+        CHECK(cista::ptr_cast(strings.entries_) == memory);
+        CHECK(strings.capacity() == capacity);
+        CHECK(strings.growth_left_ + strings.size() ==
+              decltype(strings)::capacity_to_growth(capacity));
+        CHECK(is_consistent(strings));
+        CHECK(is_consistent(numbers));
+        CHECK(strings.size() == expected.size());
+        CHECK(fragile::alive == expected.size());
+        for (auto const k : expected) {
+          REQUIRE(strings.find(data::string{text(k)}) != strings.end());
+          REQUIRE(strings.at(data::string{text(k)}) == k);
+          REQUIRE(*numbers.at(k).x_ == static_cast<int>(k));
+        }
+        auto buf = cista::serialize(strings);
+        CHECK(*cista::deserialize<decltype(strings)>(buf) == strings);
+        for (auto i = 0U; i != n_more && expected.size() != max; ++i) {
+          auto const k = 9'000'000U + i;
+          CHECK(strings.emplace(data::string{text(k)}, k).second);
+          CHECK(numbers.emplace(k, fragile{k}).second);
+          expected.push_back(k);
+        }
+      }
+    }
+    CHECK(fragile::alive == 0U);
+  }
+  CHECK(n_deleted > 5'000U);
+}
+
+// A large table uses the deleted slots again. It only grows if more than 5 of 8
+// slots are in use. Each of them would be a part of every buffer.
+TEST_CASE("hash_map: many changes in a large table") {
+  for (auto const n_live : {2'000U, 2'550U, 3'000U}) {
+    CAPTURE(n_live);
+    auto const capacity = n_live == 3'000U ? 8'191U : 4'095U;
+    auto numbers = data::hash_map<std::uint32_t, large<std::uint32_t>>{};
+    numbers.reserve(3'000U);
+    REQUIRE(numbers.capacity() == 4'095U);
+    CHECK(change(
+              numbers, 1'000'000U, n_live, 30'000U,
+              [](std::uint32_t const k) { return k; },
+              [](std::uint32_t const v) { return large<std::uint32_t>{v, {}}; },
+              [](large<std::uint32_t> const& x, std::uint32_t const v) {
+                return x.value_ == v;
+              }) == capacity);
+
+    auto strings = data::hash_map<data::string, large<data::string>>{};
+    strings.reserve(3'000U);
+    CHECK(change(
+              strings, 1'000'000U, n_live, 30'000U,
+              [](std::uint32_t const k) { return data::string{text(k)}; },
+              [](std::uint32_t const v) {
+                return large<data::string>{data::string{text(v)}, {}};
+              },
+              [](large<data::string> const& x, std::uint32_t const v) {
+                return x.value_ == text(v);
+              }) == capacity);
+  }
+}
+
+// A small table grows instead: this is faster.
+TEST_CASE("hash_map: many changes in a small table") {
+  auto m = data::hash_map<std::uint32_t, std::uint32_t>{};
+  m.reserve(3'000U);
+  REQUIRE(m.capacity() == 4'095U);
+  CHECK(change(
+            m, 1'000'000U, 2'000U, 30'000U,
+            [](std::uint32_t const k) { return k; },
+            [](std::uint32_t const v) { return v; },
+            [](std::uint32_t const x, std::uint32_t const v) {
+              return x == v;
+            }) > 4'095U);
+}
+
+// The entries of a loaded table move inside of the buffer.
+TEST_CASE("hash_map: many changes in a large deserialized table") {
+  using map = data::hash_map<data::string, large<data::string>>;
+  auto m = map{};
+  for (auto i = 0U; i != 3'000U; ++i) {
+    m.emplace(data::string{text(i)},
+              large<data::string>{data::string{text(i + 1U)}, {}});
+  }
+  REQUIRE(m.capacity() == 4'095U);
+  for (auto i = 0U; i != 1'000U; ++i) {
+    m.erase(data::string{text(i)});
+  }
+  auto buf = cista::serialize(m);
+  auto& loaded = *cista::deserialize<map>(buf);
+  for (auto i = 3'000U; i != 20'000U; ++i) {
+    REQUIRE(loaded
+                .emplace(data::string{text(i)},
+                         large<data::string>{data::string{text(i + 1U)}, {}})
+                .second);
+    REQUIRE(loaded.erase(data::string{text(i - 2'000U)}) == 1U);
+  }
+  CHECK(loaded.capacity() == 4'095U);
+  CHECK(is_consistent(loaded));
+  CHECK(!loaded.self_allocated_);
+  for (auto i = 18'000U; i != 20'000U; ++i) {
+    REQUIRE(loaded.find(data::string{text(i)}) != loaded.end());
+    CHECK(loaded.at(data::string{text(i)}).value_ == text(i + 1U));
+  }
+  loaded.clear();
 }
 
 // Entries come and go, but never more than 200 at once. The table must not grow

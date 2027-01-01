@@ -473,6 +473,11 @@ classes do not inherit the hook.
 - **`rtree`:** entries that are not in use are written like empty ones, with their
   coordinates, and freed nodes are cleared, so that deleted data does not reach a
   buffer. This does not include `mm_rtree` (section 13).
+- **Hash maps and sets:** a copy may be saved with other bytes than before, but never with
+  more. Its entries are in the same slots as those of the original, if nothing is gained by
+  inserting them again (section 10.5). Free slots are copied, too, with what deleted entries
+  have left there. `ZERO_PADDING` clears them when saving. A table of 4 MB or more with many
+  deleted entries does not grow any more, so it is saved with fewer bytes.
 - **`SERIALIZE_BIG_ENDIAN`** converts floating-point numbers, enums and the number of bits
   in a `bitvec`, too. Before, they kept the byte order of the machine. Big-endian
   buffers with such values that an older version wrote have to be written again: the
@@ -517,6 +522,8 @@ is now the one for a wrong owner, such as "vec self-allocated", not "valid bool"
 vector. A `strong` raw pointer is converted when loading. `free_self_allocated` frees the
 value of a `strong`. `cstring` and `std::pair` work with `WITH_VERSION`.
 `cista::type_hash_map_t` names the map that `type_hash` overloads take.
+`reserve(n)` of a hash map or set makes space for `n` entries in total, which makes it
+faster to fill. The table gets the capacity that it would also have after growing.
 
 ### 8.2 In reflection builds only
 
@@ -961,6 +968,18 @@ of 4 kB, the page faults of new memory take longer than writing the data.
 **Hash tables.** Saving and loading read eight control bytes at a time
 (`engine/ctrl_bytes.h`).
 
+- **A copy** takes over every entry in its slot, without hashing it. Plain entries are
+  copied as one block. There are two exceptions, where the entries are inserted one by one:
+  if there are deleted slots or the table is larger than a new one, because all slots are
+  saved, and if the table has been loaded. Pointers are hashed by their address, so a loaded
+  table does not find them any more, but its copy does.
+- **Deleted slots** cannot always be used for other entries. If a table has no free slots
+  left, it doubles its size. From 4 MB on, if at most 5 of 8 slots are in use, it makes the
+  deleted ones free instead, and moves entries to where they would be in a new table. This
+  needs no other memory. Smaller tables still grow: they fit into the cache of the CPU, and
+  there, a table with more free slots is faster. To save such a table with as few bytes as
+  possible, save a copy of it.
+
 **Strings.** A short string does not store its size: `size()` looks for the first 0, in two
 steps of eight bytes (little endian, characters of one byte). `==` of two short strings first
 compares their 16 bytes. If these are different, it compares the texts, because the bytes
@@ -1171,7 +1190,7 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `visited_objects_test.cc` | The set and the bits of `DEEP_CHECK` together remember the same objects as a plain `std::set`, also for addresses outside of the buffer and without alignment |
 | `indexed_pointer_test.cc` | Pointers into many indexed vectors are found, whatever the order of their memory, and also if the element is saved a second time later |
 | `equality_test.cc` | `equal_to` and the operators of strings compare values, not memory: padding, NaN, -0.0, offset pointers, bytes behind the end of a string |
-| `hash_table_copy_test.cc` | A copied hash table is independent, has the same entries and the capacity of a new table with these entries |
+| `hash_table_copy_test.cc` | A copied hash table is independent, has the same entries and the capacity of a new table with these entries, also if the table has been loaded or has pointers as keys. An exception while copying loses no memory. `reserve()` gives the capacity of a table that has grown, and no entry moves afterwards. After random changes, no entry is lost when deleted slots are made free, and a large table does not grow because of them |
 | `zero_padding_test.cc` | `ZERO_PADDING` clears every byte of padding and no other one |
 | `range_table_test.cc` | The table of indexed vectors agrees with a `std::map`, for any order, overlap and equal addresses |
 | `pointer_table_test.cc` | Pointers that are resolved at the end find the same objects as pointers that are resolved at once |
