@@ -465,15 +465,13 @@ struct basic_vector {
   }
 
   T* erase(T* pos) {
-    auto const r = pos;
-    T* last = end() - 1;
-    while (pos < last) {
-      std::swap(*pos, *(pos + 1));
-      pos = pos + 1;
+    T* const last = end() - 1;
+    if (pos < last) {
+      std::move(pos + 1, end(), pos);
     }
-    pos->~T();
+    last->~T();
     --used_size_;
-    return r;
+    return pos;
   }
 
   T* erase(T* first, T* last) {

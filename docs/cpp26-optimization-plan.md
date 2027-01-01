@@ -1,12 +1,14 @@
 # Where Wirebuf can still get faster: findings and plan
 
-**Status:** reviewed for regressions, phase 0 is done, nothing else is implemented ·
+**Status:** reviewed for regressions, phases 0 and 1 are done ·
 **Measured:** 2027-01-01 at commit `b02ef25`,
 GCC 16.2, `-O2`, C++26 with reflection, AMD Ryzen 7 7840HS · **Builds on:**
 [performance report](cpp26-performance-report.md),
 [implementation document](cpp26-implementation.md)
 
 ## 1. Summary
+
+"Today" is commit `b02ef25` in this document, before phase 1.
 
 Saving and loading the workloads of `tools/bench/runtime.cc` is close to what the memory
 allows. The large gains that are left are in code that **no benchmark covered** before phase 0:
@@ -333,7 +335,7 @@ have a limit in `exceptions.txt` until they are fixed.
 
 Section 3.11 has the causes, and two more operations: `recs load` and `rtree-file save`.
 
-### Phase 1: Large gains without side effects
+### Phase 1: Large gains without side effects (done)
 
 1. Set, then bitmap for `DEEP_CHECK` (3.1)
 2. `equal_to` for strings, `size()` and `==` of short strings (3.2)
@@ -343,10 +345,35 @@ Section 3.11 has the causes, and two more operations: `recs load` and `rtree-fil
 `one-pointer-deep-check` in the same time as today, lookups with long string keys take at most 60%
 of today's time and with short ones at most 80%, and `msg` has not changed.
 
-**Expected from rule 2:** the prototype of steps 1 and 2, `for_each_set_bit` and `popcount` was
-compared with today's code in all 61 operations and all container benchmarks. Two lines report
-`SLOWER`: `one-pointer-deep-check` (450 instructions more, same time) and saving
-`hash-map-strings` in C++26 (1.3%).
+**Result**, at `-O2`. "Before" is commit `b02ef25`.
+
+| Benchmark | Before | After | Instructions |
+|---|---:|---:|---:|
+| `raw-pointers-deep-check load`, C++26 | 42 ms | 3.3 ms | 25% |
+| `hash-map-strings find-long` | 5.2 ms | 2.5 ms | 62% |
+| `hash-map-strings find-short` | 2.4 ms | 1.8 ms | 80% |
+| `string-short equal` | 5.8 ms | 0.86 ms | 21% |
+| `string-short size` | 2.1 ms | 0.65 ms | 50% |
+| `string-short sort` | 2.3 ms | 1.3 ms | 72% |
+| `bitset for-each-set-bit` | 1.9 ms | 0.11 ms | 14% |
+| `bitvec count` | 0.23 ms | 0.10 ms | 69% |
+| `vector erase-first` | 0.50 ms | 0.15 ms | under 1% |
+| `vector equal`, C++26 | 0.31 ms | 0.19 ms | 20% |
+
+**Rule 2:** of all operations, two report `SLOWER`, both only at `-O2`, and both take the same
+time as before: loading `one-pointer-deep-check` (38 to 56 instructions more) and saving
+`hash-map-strings` in C++26 (1.3%, one instruction for each long string). `msg` has not changed.
+
+**Different from the prototype:**
+
+- Two allocations for the first object made `one-pointer-deep-check` slower. Now the first 32
+  objects only go to the set, which needs one, as before.
+- The state of the second pass made the first pass slower, also without `DEEP_CHECK`. Now the
+  second pass is a function of its own.
+- `popcount` uses bit tricks only with GCC for x86 without `-mpopcnt`. Clang and other processors
+  already have a fast version.
+
+**Not tested:** MSVC and 32 bits, which are only in the CI.
 
 ### Phase 2: Saving, and what is behind `master`
 
