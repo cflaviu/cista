@@ -10,7 +10,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <tuple>
 #include <vector>
 
@@ -35,6 +34,7 @@
 #include "cista/engine/predict.h"
 #include "cista/engine/prefetch.h"
 #include "cista/engine/save_analysis.h"
+#include "cista/engine/visited_objects.h"
 #include "cista/exception.h"
 #include "cista/force_inline.h"
 #include "cista/free_self_allocated.h"
@@ -1847,12 +1847,6 @@ struct deserialization_context {
   std::vector<task> mutable tasks_;
 };
 
-namespace detail {
-// Its address identifies T. (Not const: linkers can merge equal constants.)
-template <typename T>
-inline char type_id_v{};
-}  // namespace detail
-
 template <mode Mode>
 struct deep_check_context : public deserialization_context<Mode> {
   using parent = deserialization_context<Mode>;
@@ -1861,7 +1855,7 @@ struct deep_check_context : public deserialization_context<Mode> {
 
   template <typename Key>
   bool add_checked(void const* v) const {
-    return checked_.emplace(&detail::type_id_v<Key>, v).second;
+    return visited_.template add<Key>(v);
   }
 
   template <typename T>
@@ -1871,7 +1865,8 @@ struct deep_check_context : public deserialization_context<Mode> {
 
   bool mutable is_following_ptrs_{false};
   std::vector<typename parent::task> mutable ptrs_;
-  std::set<std::pair<void const*, void const*>> mutable checked_;
+  detail::visited_objects mutable visited_{
+      this->from_, this->to_ == 0U ? 0U : this->buffer_size()};
 };
 
 namespace detail {
@@ -3146,6 +3141,15 @@ void deserialize_all(Ctx const& c, T* el) {
   }
 }
 
+// The second pass. Most buffers do not need it: it must not slow down the first
+// one.
+template <typename Ctx, typename T>
+CISTA_NEVER_INLINE void deserialize_again(std::uint8_t const* from,
+                                          std::uint8_t const* to, T* el) {
+  auto const c = Ctx{from, to};
+  deserialize_all(c, el);
+}
+
 }  // namespace detail
 
 template <typename T, mode const Mode = mode::NONE>
@@ -3175,8 +3179,7 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
       detail::ordered_context<Mode> c{from, to, el};
       detail::deserialize_all(c, el);
       if (c.is_modified_ && !c.is_in_order()) {
-        deep_context c1{from, to};
-        detail::deserialize_all(c1, el);
+        detail::deserialize_again<deep_context>(from, to, el);
       }
     } else {
       deserialization_context<Mode> c{from, to};
@@ -3186,8 +3189,7 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
                      is_mode_disabled(Mode, mode::UNCHECKED)) &&
                     detail::needs_second_pass_v<deep_context, decay_t<T>>) {
         if (is_mode_enabled(Mode, mode::DEEP_CHECK) || c.is_modified_) {
-          deep_context c1{from, to};
-          detail::deserialize_all(c1, el);
+          detail::deserialize_again<deep_context>(from, to, el);
         }
       }
     }

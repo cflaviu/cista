@@ -147,6 +147,7 @@ C++17 implementation (section 9.1).
 | `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`, `CISTA_NO_BLOCK_ORDER`, `CISTA_NO_BYTE_PERMUTATION` | turn off one technique of section 10.4 |
 | `CISTA_ENGINE_CONSERVATIVE` | turns off all eight; the output does not change |
 | `CISTA_NO_HUGE_PAGES` | never ask Linux for pages of 2 MB, in any build (section 10.5) |
+| `CISTA_NO_VISITED_BITS` | `DEEP_CHECK` remembers all visited objects in a `std::set`, in any build (section 10.3) |
 
 **CUDA.** If `__CUDACC__` is defined, reflection is never used, whatever the flags.
 
@@ -751,6 +752,17 @@ To visit each object once, `DEEP_CHECK` remembers pairs of an address and a type
 build, the type is identified by the address of a variable (`type_id_v<T>`), not by its
 type hash, which is cheaper and cannot collide.
 
+The first objects go to a `std::set`, which needs no memory for a buffer without such
+pointers. If there are many objects of a type, each address where one can be gets a bit
+(`engine/visited_objects.h`). The memory for these bits has to be cleared, so they are only
+used once the set has cost as much time as that. A hash table would be simpler, but whoever
+makes a buffer could choose addresses that collide. Addresses outside of the buffer, which
+are possible with `UNCHECKED`, always go to the set. This works in every build.
+`CISTA_NO_VISITED_BITS` turns the bits off.
+
+The second pass is a function of its own (`deserialize_again`): most buffers do not need it,
+and its state must not take registers from the first pass.
+
 **Bitwise equality.** `cista::equal_to` uses one `memcmp` for types without padding
 whose leaves are all integers or enums without a user `operator==`.
 
@@ -1071,7 +1083,8 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know. They do not depend on where the blocks are in memory |
 | `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Errors of a full disk are reported |
 | `mmap_test.cc` | The file has its final size and content when the mapping is destroyed |
-| `deep_check_test.cc` | `DEEP_CHECK` checks targets that are next to each other, in the last byte, or at the same address with several types. With `UNCHECKED`, a target can be outside of the buffer |
+| `deep_check_test.cc` | `DEEP_CHECK` checks targets that are next to each other, in the last byte, or at the same address with several types, also if there are many. With `UNCHECKED`, a target can be outside of the buffer |
+| `visited_objects_test.cc` | The set and the bits of `DEEP_CHECK` together remember the same objects as a plain `std::set`, also for addresses outside of the buffer and without alignment |
 | `indexed_pointer_test.cc` | Pointers into many indexed vectors are found, whatever the order of their memory, and also if the element is saved a second time later |
 | `equality_test.cc` | `equal_to` and the operators of strings compare values, not memory: padding, NaN, -0.0, offset pointers, bytes behind the end of a string |
 | `hash_table_copy_test.cc` | A copied hash table is independent, has the same entries and the capacity of a new table with these entries |
@@ -1226,6 +1239,7 @@ Paths are relative to `include/cista/`.
 | `engine/predict.h` | Predicting where the blocks are |
 | `engine/byte_order.h` | Converting whole structs to another byte order |
 | `engine/pointer_table.h` | Resolving non-owning pointers at the end |
+| `engine/visited_objects.h` | Which objects `DEEP_CHECK` has already visited |
 | `engine/ctrl_bytes.h` | The control bytes of hash tables, eight at a time |
 | `engine/padding.h` | Padding of `cista_members()` types |
 | `engine/byte_range.h` | A range of bytes in an object |
@@ -1238,7 +1252,7 @@ Paths are relative to `include/cista/`.
 | `targets/file.h` | Writing to a file, and its cache |
 | `huge_pages.h` | Asking Linux for pages of 2 MB |
 | `serialization.h` | Public functions, contexts, and the code that runs |
-| `attributes.h` | `CISTA_COLD`, `CISTA_INDETERMINATE` |
+| `attributes.h` | `CISTA_COLD`, `CISTA_NEVER_INLINE`, `CISTA_INDETERMINATE` |
 
 Outside of it: `tools/to_tuple_generator` generates `to_tuple.h`, `tools/bench` has the
 benchmarks, and `tools/fuzz/replay_main.cc` is the replay driver of the fuzz targets.
