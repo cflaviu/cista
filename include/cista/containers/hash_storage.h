@@ -11,9 +11,11 @@
 #include <type_traits>
 
 #include "cista/aligned_alloc.h"
+#include "cista/attributes.h"
 #include "cista/bit_counting.h"
 #include "cista/containers/ptr.h"
 #include "cista/decay.h"
+#include "cista/engine/ctrl_bytes.h"
 #include "cista/exception.h"
 #include "cista/hash.h"
 #include "cista/type_traits.h"
@@ -284,10 +286,25 @@ struct hash_storage {
     other.reset();
   }
 
-  hash_storage(hash_storage const& other) {
-    if (other.size() != 0U) {
-      for (const auto& v : other) {
-        emplace(v);
+  // If a copy of an entry throws an exception, the destructor cleans up.
+  hash_storage(hash_storage const& other) : hash_storage() {
+    if (other.size_ == 0U) {
+      return;
+    }
+    // Every entry can stay in its slot, except in two cases:
+    //   - There are deleted slots, or the table is larger than a new one. All
+    //   of
+    //     its slots would be a part of every buffer.
+    //   - The table has been loaded. Its entries may have other hashes now:
+    //     pointers are hashed by their address.
+    auto const capacity = capacity_for(other.size_);
+    if (other.self_allocated_ && other.capacity_ == capacity &&
+        other.growth_left_ == capacity_to_growth(capacity) - other.size_) {
+      copy_slots(other);
+    } else {
+      reserve(other.size_);
+      for (auto const& entry : other) {
+        insert_copy(entry);
       }
     }
   }
@@ -618,8 +635,48 @@ struct hash_storage {
         static_cast<ctrl_t>(c);
   }
 
-  void rehash_and_grow_if_necessary() {
+  CISTA_NEVER_INLINE void rehash_and_grow_if_necessary() {
     resize(capacity_ == 0U ? 1U : capacity_ * 2U + 1U);
+  }
+
+  // For a table without memory.
+  void copy_slots(hash_storage const& other) {
+    allocate_entries(other.capacity_);
+    auto* const entries = ptr_cast(entries_);
+    auto const* const other_entries = ptr_cast(other.entries_);
+    if constexpr (std::is_trivially_copyable_v<T> &&
+                  std::is_copy_constructible_v<T>) {
+      std::memcpy(static_cast<void*>(entries), other_entries,
+                  block_size(other.capacity_));
+    } else {
+      // A control byte is set after its entry: clear() only finds complete
+      // ones.
+      auto* const ctrl = ptr_cast(ctrl_);
+      auto const* const other_ctrl = ptr_cast(other.ctrl_);
+      detail::for_each_full<false>(other_ctrl,
+                                   static_cast<std::size_t>(other.capacity_),
+                                   [&](std::size_t const i) {
+                                     new (entries + i) T(other_entries[i]);
+                                     ctrl[i] = other_ctrl[i];
+                                   });
+      std::memcpy(ctrl, other_ctrl,
+                  static_cast<std::size_t>(other.capacity_) + 1U + WIDTH);
+    }
+    size_ = other.size_;
+    growth_left_ = other.growth_left_;
+  }
+
+  // For a table that has space for the entry, and no deleted slots.
+  void insert_copy(T const& entry) {
+    auto const hash = compute_hash(GetKey()(entry));
+    if (find_index(GetKey()(entry), hash).has_value()) {
+      return;
+    }
+    auto const i = find_first_non_full(hash).offset_;
+    new (entries_ + i) T(entry);
+    set_ctrl(i, h2(hash));
+    ++size_;
+    --growth_left_;
   }
 
   void reset_growth_left() noexcept {
