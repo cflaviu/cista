@@ -304,31 +304,64 @@ struct protect_shared_bytes {
   protected_bytes node_;
 };
 
-// mode::ZERO_PADDING: bytes that carry no data are written as 0.
+template <typename Target>
+struct is_buf : std::false_type {};
+
+template <typename Buf>
+struct is_buf<buf<Buf>> : std::true_type {};
+
+// True if the context saves to a cista::buf. It can be a context of the user,
+// without a t_.
+template <typename Ctx, typename = void>
+struct saves_to_buf : std::false_type {};
+
 template <typename Ctx>
-void write_zeros(Ctx& c, offset_t pos, std::size_t n) {
-  if (c.protected_ != nullptr) {
-    for (; n != 0U; --n, ++pos) {
-      if (!c.protected_->contains(pos)) {
-        c.write(pos, std::uint8_t{0U});
-      }
+struct saves_to_buf<Ctx, std::void_t<decltype(std::declval<Ctx&>().t_)>>
+    : is_buf<decay_t<decltype(std::declval<Ctx&>().t_)>> {};
+
+// Not inlined: hardly any type needs it.
+template <typename Ctx>
+CISTA_NEVER_INLINE void write_zeros_at_unprotected(Ctx& c, offset_t pos,
+                                                   std::size_t n) {
+  for (; n != 0U; --n, ++pos) {
+    if (!c.protected_->contains(pos)) {
+      c.write(pos, std::uint8_t{0U});
     }
+  }
+}
+
+// mode::ZERO_PADDING: bytes that carry no data are written as 0. Inlined: n is
+// nearly always a constant, so one or two stores are left.
+template <typename Ctx>
+CISTA_FORCE_INLINE void write_zeros(Ctx& c, offset_t pos, std::size_t n) {
+  if (c.protected_ != nullptr) {
+    write_zeros_at_unprotected(c, pos, n);
     return;
   }
+  auto const write = [&](auto const zeros) CISTA_LAMBDA_INLINE {
+    if constexpr (saves_to_buf<Ctx>::value) {
+      std::memcpy(c.t_.addr(pos), &zeros, sizeof(zeros));
+    } else {
+      c.write(pos, zeros);
+    }
+    pos += static_cast<offset_t>(sizeof(zeros));
+  };
+  if constexpr (saves_to_buf<Ctx>::value) {
+    // One check for all writes.
+    verify(c.t_.size() >= static_cast<std::size_t>(pos) + n,
+           "out of bounds write");
+  }
   for (; n >= sizeof(std::uint64_t); n -= sizeof(std::uint64_t)) {
-    c.write(pos, std::uint64_t{0U});
-    pos += static_cast<offset_t>(sizeof(std::uint64_t));
+    write(std::uint64_t{0U});
   }
   if ((n & 4U) != 0U) {
-    c.write(pos, std::uint32_t{0U});
-    pos += 4;
+    write(std::uint32_t{0U});
   }
   if ((n & 2U) != 0U) {
-    c.write(pos, std::uint16_t{0U});
-    pos += 2;
+    write(std::uint16_t{0U});
   }
   if ((n & 1U) != 0U) {
-    c.write(pos, std::uint8_t{0U});
+    write(std::uint8_t{0U});
   }
 }
 
@@ -777,12 +810,6 @@ template <mode Mode, typename T>
 struct saved_as_clean_copy<
     Mode, T, std::void_t<decltype(T::template saved_as_clean_copy<Mode>())>>
     : std::bool_constant<T::template saved_as_clean_copy<Mode>()> {};
-
-template <typename Target>
-struct is_buf : std::false_type {};
-
-template <typename Buf>
-struct is_buf<buf<Buf>> : std::true_type {};
 
 // Appends clean copies of the elements, in blocks. Returns where they start.
 template <typename Ctx, typename T>
