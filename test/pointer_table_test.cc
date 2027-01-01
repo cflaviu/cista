@@ -427,7 +427,6 @@ TEST_CASE("pointers: many in a file") {
 }
 
 TEST_CASE("pointers: how many wait in a file") {
-  constexpr auto const kMax = std::size_t{1U} << 20U;
   constexpr auto const kName = "pointer_table_test_wait.bin";
 
   auto const n_waiting = [&](char const* const open_mode, bool const is_cached,
@@ -448,13 +447,14 @@ TEST_CASE("pointers: how many wait in a file") {
       result = c.pending_.size();
       c.resolve_pending_pointers();
     }
-    f.stop_caching();
+    f.flush();
     return result;
   };
 
 #ifdef _WIN32
   CHECK(n_waiting("w+", true, 100U) == 0U);
 #else
+  constexpr auto const kMax = std::size_t{1U} << 20U;
   CHECK(n_waiting("w+", true, 100U) == 100U);
   CHECK(n_waiting("w+", true, kMax) == kMax);
   CHECK(n_waiting("w+", true, kMax + 100U) == kMax);
