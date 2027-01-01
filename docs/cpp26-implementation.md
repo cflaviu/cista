@@ -967,6 +967,12 @@ everything else has been saved. Then the number of objects is known, so the tabl
 finds them gets its final size at once. And the next pointers are known, so their places
 in the table are loaded into the cache ahead.
 
+In a file, this holds for the first 2^20 pointers. They need 16 MB of memory; without a
+limit, a graph with many pointers could need more memory than its file is large. All
+further pointers are looked up at once if their object has already been saved. This is also
+how it works for a file that is open for writing only and for targets of yours, because
+there it can take long to change bytes that were written before.
+
 **Pointers into indexed vectors** (`engine/range_table.h`) cannot wait: if an element is saved
 a second time later, the first copy counts. The elements are not saved one by one, so the
 pointer is found by the memory of its vector. As long as the vectors come in ascending order of

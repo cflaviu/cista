@@ -98,7 +98,11 @@ struct pointer_tables {
   // object is saved several times, the first one counts, so it makes no
   // difference if a pointer waits. But one to an element of an indexed vector
   // could find another object, which is saved later.
+  //
+  // In a file, they are the first ones, up to a limit: each needs 16 bytes of
+  // memory, and saving to a file should not need much.
   pending_list pending_;
+  std::size_t n_pending_{0U};  // only counted for a file
 
   // For pointers that do not wait. The first of them fills offsets_ with
   // objects_, and it gets all further objects.
@@ -170,11 +174,12 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
       write(pos, convert_endian<MODE>(NULLPTR_OFFSET));
       return true;
     }
-    if constexpr (detail::is_buffer<Target>::value) {
-      if (add_pending && this->vector_ranges_.empty()) {
-        this->pending_.emplace_back(ptr_cast(ptr), pos);
-        return true;
+    if (add_pending && can_wait()) {
+      if constexpr (std::is_same_v<Target, file>) {
+        ++this->n_pending_;
       }
+      this->pending_.emplace_back(ptr_cast(ptr), pos);
+      return true;
     }
     if (!this->has_offsets_) {
       this->has_offsets_ = true;
@@ -200,26 +205,43 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
     return false;
   }
 
+  // True if a pointer can be resolved at the end, when all objects are known.
+  CISTA_FORCE_INLINE bool can_wait() const {
+    if constexpr (detail::is_buffer<Target>::value) {
+      return this->vector_ranges_.empty();
+    } else if constexpr (std::is_same_v<Target, file>) {
+      constexpr auto const kMaxPending = std::size_t{1U} << 20U;  // 16 MB
+      return !this->has_offsets_ && this->vector_ranges_.empty() &&
+             this->n_pending_ != kMaxPending && t_.can_change_quickly();
+    } else {
+      return false;
+    }
+  }
+
   // After everything has been saved.
   void resolve_pending_pointers() {
-    if constexpr (detail::is_buffer<Target>::value) {
-      CISTA_INDETERMINATE auto const table =
-          detail::pointer_table{this->objects_};
-      // From here on, offsets_ is only for what the table does not have.
-      this->has_offsets_ = true;
-      this->pending_.for_each(
-          [&](pending_offset const& p) {
-            if (auto const* const o = table.find(p.origin_ptr_); o != nullptr) {
-              write(p.pos_, convert_endian<MODE>(o->pos_ - p.pos_));
-            } else {
-              resolve_at_end(p);
-            }
-          },
-          [&](pending_offset const& p) { table.prefetch(p.origin_ptr_); });
-    } else {
-      this->pending_.for_each(
-          [&](pending_offset const& p) { resolve_at_end(p); });
+    constexpr auto const is_buffer = detail::is_buffer<Target>::value;
+    if constexpr (is_buffer || std::is_same_v<Target, file>) {
+      if (is_buffer || !this->has_offsets_) {
+        CISTA_INDETERMINATE auto const table =
+            detail::pointer_table{this->objects_};
+        // From here on, offsets_ is only for what the table does not have.
+        this->has_offsets_ = true;
+        this->pending_.for_each(
+            [&](pending_offset const& p) {
+              if (auto const* const o = table.find(p.origin_ptr_);
+                  o != nullptr) {
+                write(p.pos_, convert_endian<MODE>(o->pos_ - p.pos_));
+              } else {
+                resolve_at_end(p);
+              }
+            },
+            [&](pending_offset const& p) { table.prefetch(p.origin_ptr_); });
+        return;
+      }
     }
+    this->pending_.for_each(
+        [&](pending_offset const& p) { resolve_at_end(p); });
   }
 
   void resolve_at_end(pending_offset const& p) {
