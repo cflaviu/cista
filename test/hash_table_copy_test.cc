@@ -2,12 +2,16 @@
 // change for a long time.
 
 #include <cstdint>
+#include <algorithm>
 #include <limits>
+#include <memory>
 #include <new>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "doctest.h"
@@ -218,6 +222,44 @@ struct checker {
   }
 };
 
+// Hashes a number, and counts how often it does.
+struct counting_hash {
+  std::size_t operator()(std::uint32_t const x) const {
+    ++count;
+    return cista::hashing<std::uint32_t>{}(x);
+  }
+  static unsigned count;
+};
+unsigned counting_hash::count = 0U;
+
+// The copy constructor throws an exception when there are max_alive of them.
+struct fragile {
+  explicit fragile(std::uint32_t const x) : x_{std::make_unique<int>(x)} {
+    ++alive;
+  }
+  fragile(fragile const& o) : x_{std::make_unique<int>(*o.x_)} {
+    if (alive == max_alive) {
+      throw std::runtime_error{"too many"};
+    }
+    ++alive;
+  }
+  fragile(fragile&& o) noexcept : x_{std::move(o.x_)} { ++alive; }
+  fragile& operator=(fragile const&) = delete;
+  fragile& operator=(fragile&&) = delete;
+  ~fragile() { --alive; }
+
+  std::unique_ptr<int> x_;
+  static unsigned alive, max_alive;
+};
+unsigned fragile::alive = 0U;
+unsigned fragile::max_alive = 0U;
+
+struct with_pointers {
+  data::vector<data::unique_ptr<std::uint32_t>> targets_;
+  data::hash_set<data::ptr<std::uint32_t>> set_;
+  data::hash_map<data::ptr<std::uint32_t>, std::uint32_t> map_;
+};
+
 }  // namespace hash_table_copy_test
 
 using namespace hash_table_copy_test;
@@ -285,6 +327,119 @@ TEST_CASE("hash_map copy: a deserialized map") {
 
   auto buf = cista::serialize(copy);
   CHECK(check::has_entries(*cista::deserialize<check::map>(buf), 100U, 400U));
+}
+
+// Without deleted slots, every entry stays where it is: nothing is hashed, and
+// the copy is saved with the same bytes.
+TEST_CASE("hash_map copy: entries stay in their slots") {
+  constexpr auto const mode = cista::mode::ZERO_PADDING;
+  for (auto const n : {1U, 3U, 6U, 7U, 14U, 15U, 100U, 1'000U}) {
+    CAPTURE(n);
+    auto numbers =
+        data::hash_map<std::uint32_t, std::uint32_t, counting_hash>{};
+    auto strings = data::hash_map<data::string, data::string>{};
+    for (auto i = 0U; i != n; ++i) {
+      numbers.emplace(i, i + 1U);
+      strings.emplace(data::string{text(i)}, data::string{text(i + 1U)});
+    }
+
+    counting_hash::count = 0U;
+    auto const copy = numbers;
+    CHECK(counting_hash::count == 0U);
+    CHECK(copy.growth_left_ == numbers.growth_left_);
+    CHECK(cista::serialize<mode>(copy) == cista::serialize<mode>(numbers));
+    CHECK(copy == numbers);
+
+    auto const strings_copy = strings;
+    CHECK(cista::serialize<mode>(strings_copy) ==
+          cista::serialize<mode>(strings));
+    CHECK(strings_copy == strings);
+
+    // A table that is too large, and one with deleted slots.
+    auto large = decltype(numbers){};
+    large.reserve(5U * n);
+    for (auto i = 0U; i != 4U * n; ++i) {
+      large.emplace(i, i + 1U);
+    }
+    for (auto i = n; i != 4U * n; ++i) {
+      large.erase(i);
+    }
+    auto const small = large;
+    CHECK(small.capacity() == numbers.capacity());
+    CHECK(small.growth_left_ == numbers.growth_left_);
+    CHECK(small == numbers);
+  }
+}
+
+// Pointers are hashed by their address, which changes when they are loaded. The
+// loaded table does not find them any more, but a copy does.
+TEST_CASE("hash_map copy: a deserialized map with pointers as keys") {
+  constexpr auto const n = 200U;
+  auto const buf = [&] {
+    auto x = with_pointers{};
+    for (auto i = 0U; i != n; ++i) {
+      x.targets_.emplace_back(data::make_unique<std::uint32_t>(i));
+      x.set_.emplace(x.targets_.back().get());
+      x.map_.emplace(data::ptr<std::uint32_t>{x.targets_.back().get()}, i);
+    }
+    return cista::serialize(x);
+  }();
+
+  // At two addresses, so that they are different from the original ones.
+  for (auto const offset : {0U, 4096U}) {
+    auto memory = cista::byte_buf(buf.size() + offset);
+    std::copy(begin(buf), end(buf), begin(memory) + offset);
+    auto const& x = *cista::deserialize<with_pointers>(
+        memory.data() + offset, memory.data() + memory.size());
+    auto const set = x.set_;
+    auto const map = x.map_;
+    CHECK(set.size() == n);
+    for (auto i = 0U; i != n; ++i) {
+      auto const ptr = data::ptr<std::uint32_t>{
+          const_cast<std::uint32_t*>(x.targets_[i].get())};
+      CHECK(set.find(ptr) != set.end());
+      REQUIRE(map.find(ptr) != map.end());
+      CHECK(map.at(ptr) == i);
+    }
+  }
+}
+
+// The entries that have been copied already are destroyed (checked by the
+// counter), and no memory is lost (checked by the address sanitizer).
+TEST_CASE("hash_map copy: the constructor of an entry throws an exception") {
+  using map = data::hash_map<std::uint32_t, fragile>;
+  constexpr auto const n = 20U;
+  for (auto const n_erased : {0U, 5U}) {
+    CAPTURE(n_erased);
+    auto original = map{};
+    for (auto i = 0U; i != n + n_erased; ++i) {
+      original.emplace(i, fragile{i});
+    }
+    for (auto i = n; i != n + n_erased; ++i) {
+      original.erase(i);
+    }
+    REQUIRE(fragile::alive == n);
+
+    for (auto const n_copies : {0U, 1U, 7U, 8U, 19U}) {
+      CAPTURE(n_copies);
+      auto assigned = map{};
+      assigned.emplace(1'000U, fragile{1'000U});
+      fragile::max_alive = n + 1U + n_copies;
+      CHECK_THROWS_AS(map{original}, std::runtime_error);
+      CHECK(fragile::alive == n + 1U);
+      CHECK_THROWS_AS(assigned = original, std::runtime_error);
+      CHECK(fragile::alive == n + 1U);
+      REQUIRE(assigned.find(1'000U) != assigned.end());
+      fragile::max_alive = 0U;
+    }
+
+    CHECK(map{original}.size() == n);
+    CHECK(fragile::alive == n);
+    for (auto i = 0U; i != n; ++i) {
+      CHECK(*original.at(i).x_ == static_cast<int>(i));
+    }
+  }
+  CHECK(fragile::alive == 0U);
 }
 
 // Entries come and go, but never more than 200 at once. The table must not grow
