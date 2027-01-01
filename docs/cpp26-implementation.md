@@ -764,7 +764,8 @@ The second pass is a function of its own (`deserialize_again`): most buffers do 
 and its state must not take registers from the first pass.
 
 **Bitwise equality.** `cista::equal_to` uses one `memcmp` for types without padding
-whose leaves are all integers or enums without a user `operator==`.
+whose leaves are all integers or enums without a user `operator==`. A vector or an array of
+such a type is compared with one `memcmp`, too. For integers, this works in every build.
 
 **One walk.** Pointer elision, the second pass and most of section 10.4 depend on what
 there is among all the types below the root. One walk through the type graph for saving
@@ -920,6 +921,14 @@ steps of eight bytes (little endian, characters of one byte). `==` of two short 
 compares their 16 bytes. If these are different, it compares the texts, because the bytes
 behind the end can be anything. `cista::equal_to`, which the hash tables use, compares strings
 of the same one-byte characters with `memcmp`.
+
+**Bits.** `bitset::for_each_set_bit` goes from one set bit to the next, like `bitvec` does.
+Without `-mpopcnt`, GCC calls a function of its library to count bits, so `popcount` does it
+with a few shifts and additions there.
+
+**Vectors.** `erase(pos)` moves the elements behind `pos` by one, as `std::vector` does, instead
+of swapping each with the next one. For types that can be copied as bytes, this is one
+`memmove`.
 
 **Non-owning pointers** (`engine/pointer_table.h`). In a buffer, they are resolved after
 everything else has been saved. Then the number of objects is known, so the table that

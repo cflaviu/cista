@@ -112,6 +112,15 @@ inline std::size_t popcount(std::uint64_t const b) noexcept {
       __popcnt(static_cast<std::uint32_t>(b >> 32U)));
 #elif defined(__INTEL_COMPILER)
   return static_cast<std::size_t>(_mm_popcnt_u64(b));
+#elif defined(__GNUC__) && !defined(__clang__) && \
+    (defined(__x86_64__) || defined(__i386__)) && !defined(__POPCNT__)
+  // Without the instruction, GCC calls a function of its library. So count in
+  // groups of 2, 4 and 8 bits, and add the 8 bytes with a multiplication.
+  auto x = b;
+  x -= (x >> 1U) & 0x5555555555555555ULL;
+  x = (x & 0x3333333333333333ULL) + ((x >> 2U) & 0x3333333333333333ULL);
+  x = (x + (x >> 4U)) & 0x0F0F0F0F0F0F0F0FULL;
+  return static_cast<std::size_t>((x * 0x0101010101010101ULL) >> 56U);
 #else
   return static_cast<std::size_t>(__builtin_popcountll(b));
 #endif

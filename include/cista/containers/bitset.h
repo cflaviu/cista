@@ -118,13 +118,10 @@ struct bitset {
 
   template <typename Fn>
   void for_each_set_bit(Fn&& f) const {
-    auto const check_block = [&](std::size_t const i, block_t const block) {
-      if (block != 0U) {
-        for (auto bit = std::size_t{0U}; bit != bits_per_block; ++bit) {
-          if ((block & (block_t{1U} << bit)) != 0U) {
-            f(std::size_t{i * bits_per_block + bit});
-          }
-        }
+    auto const check_block = [&](std::size_t const i, block_t block) {
+      while (block != 0U) {
+        f(std::size_t{i * bits_per_block + trailing_zeros(block)});
+        block &= block - 1U;
       }
     };
     for (auto i = std::size_t{0U}; i != blocks_.size() - 1; ++i) {
