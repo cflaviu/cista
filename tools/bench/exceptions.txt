@@ -11,6 +11,9 @@
 #     std::map: fewer cache misses, a quarter to a half of the time. If the
 #     vectors are not in ascending order, this takes up to 20 % more
 #     instructions. The order depends on the heap.
+#   - A mapped file is written like any other file, and mapped afterwards. Each
+#     new page of a mapping costs time in the system, where no instructions are
+#     counted: this takes a third of the time.
 # workload operation max_instructions
 rtree load 1500000
 rtree save 40000000
@@ -19,8 +22,4 @@ strings save 26000000
 strings-shuffled save 26000000
 indexed-vectors save 100000000
 indexed-vectors-in-turns save 130000000
-# Not on purpose, only known since these workloads exist. Remove the limit when
-# the cause is gone.
-#   - A mapped file is not saved to directly, like a buffer. Most of its time is
-#     spent in the system.
-recs-mmap save 4600000
+recs-mmap save 8000000

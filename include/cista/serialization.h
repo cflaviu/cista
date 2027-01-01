@@ -1729,6 +1729,32 @@ void serialize_to_memory(Buf& b, T& value) {
 
 #endif
 
+// True if a file can take the place of a mapping of it to save a T: the
+// functions of Cista do not care, but the ones of a user could.
+template <typename TrackingContext, typename Target, typename T>
+constexpr bool can_save_to_file() {
+#if CISTA_HAS_REFLECTION && !defined(CISTA_NO_DIRECT_SAVE) && !defined(_WIN32)
+  if constexpr (std::is_same_v<Target, buf<mmap>>) {
+    return saved_by_cista_v<TrackingContext, T>;
+  }
+#endif
+  return false;
+}
+
+// Saves to the file if it has to be mapped again in any case. Otherwise the
+// pages can already be there, and then the mapping is faster.
+template <mode Mode, bool TrackPointers, typename T>
+void serialize_to_mapping(buf<mmap>& b, T& value) {
+#ifndef _WIN32
+  if (b.buf_.is_full()) {
+    b.buf_.append_to_file(
+        [&](file& f) { serialize_root<Mode, TrackPointers>(f, value); });
+    return;
+  }
+#endif
+  serialize_root<Mode, TrackPointers>(b, value);
+}
+
 }  // namespace detail
 
 template <mode const Mode = mode::NONE, typename Target, typename T>
@@ -1752,6 +1778,9 @@ void serialize(Target& t, T& value) {
 #if CISTA_HAS_REFLECTION
     detail::serialize_to_memory<Mode, track_pointers>(t.buf_, value);
 #endif
+  } else if constexpr (detail::can_save_to_file<tracking_context, Target,
+                                                decay_t<T>>()) {
+    detail::serialize_to_mapping<Mode, track_pointers>(t, value);
   } else {
     detail::serialize_root<Mode, track_pointers>(t, value);
   }

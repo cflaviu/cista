@@ -21,6 +21,7 @@
 
 #include "cista/next_power_of_2.h"
 #include "cista/targets/file.h"
+#include "cista/unused_param.h"
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -170,6 +171,43 @@ struct mmap {
       resize_map(next_power_of_two(new_size));
     }
   }
+
+#ifndef _WIN32
+  // True if the file has to be mapped again to make it larger.
+  bool is_full() const noexcept { return used_size_ == size_; }
+
+  // Only if is_full(): fn(file&) appends to the file, and the file is mapped
+  // once afterwards. This is faster than to write to a mapping whose pages are
+  // all new: the system has to prepare each of them at its first use. If fn
+  // throws, the file and the mapping stay as they were. Without space for the
+  // larger mapping, the file does.
+  template <typename Fn>
+  void append_to_file(Fn&& fn) {
+    verify(is_writable(prot_), "read-only not resizable");
+    verify(is_full(), "append to a file with unused space");
+
+    struct restore_file {
+      ~restore_file() {
+        if (f_ != nullptr) {
+          f_->cache_ = nullptr;
+          auto const r = ::ftruncate(f_->fd(), static_cast<off_t>(size_));
+          CISTA_UNUSED_PARAM(r)
+        }
+      }
+      file* f_;
+      std::size_t size_;
+    } on_error{&f_, size_};
+
+    f_.size_ = size_;
+    fn(f_);
+    auto const new_size = f_.size_;
+    if (new_size != size_) {
+      resize_map(next_power_of_two(new_size));
+      used_size_ = new_size;
+    }
+    on_error.f_ = nullptr;
+  }
+#endif
 
   std::size_t size() const noexcept { return used_size_; }
 
