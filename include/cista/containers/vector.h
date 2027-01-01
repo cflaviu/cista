@@ -15,6 +15,7 @@
 #include "cista/construct.h"
 #include "cista/containers/ptr.h"
 #include "cista/exception.h"
+#include "cista/huge_pages.h"
 #include "cista/is_iterable.h"
 #include "cista/next_power_of_2.h"
 #include "cista/strong.h"
@@ -432,6 +433,7 @@ struct basic_vector {
     if (mem == nullptr) {
       throw_exception(std::bad_alloc());
     }
+    use_huge_pages(mem.get(), num_bytes);
     auto const mem_buf = static_cast<T*>(mem.get());
     construct(mem_buf + used_size_);
 

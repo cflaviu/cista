@@ -489,8 +489,9 @@ classes do not inherit the hook.
   `serialize()` returns, and writes large arrays after their elements (section 10.5). So
   `serialize()` may only notice at its end that the disk is full. It throws the same
   exceptions as before.
-- **Memory blocks of 4 MB or more** ask Linux for pages of 2 MB (section 10.5). They can
-  take up to 2 MB more memory than they need. `CISTA_NO_HUGE_PAGES` turns this off.
+- **Memory blocks of 4 MB or more**, also those of vectors and hash tables, ask Linux for
+  pages of 2 MB (section 10.5). They can take up to 2 MB more memory than they need.
+  `CISTA_NO_HUGE_PAGES` turns this off.
 
 **Stricter loading** (not with `UNCHECKED` or `CAST`):
 
@@ -962,8 +963,9 @@ open in append mode, and there is no such cache on Windows.
 **Large blocks.** They are copied in parts of 1 MB. For more than some MB, `memcpy()` of
 glibc bypasses the caches. This can take three times as long if the target is less than
 700 bytes ahead of the source modulo 4096, and here it usually is. From 4 MB on, a
-`cista::buf` and a `cista::buffer` ask Linux for pages of 2 MB (`huge_pages.h`): with pages
-of 4 kB, the page faults of new memory take longer than writing the data.
+`cista::buf`, a `cista::buffer`, vectors and hash tables ask Linux for pages of 2 MB
+(`huge_pages.h`): with pages of 4 kB, the page faults of new memory take longer than writing
+the data. A vector that grows to 20 million numbers takes 61 instead of 269 ms.
 
 **Hash tables.** Saving and loading read eight control bytes at a time
 (`engine/ctrl_bytes.h`).

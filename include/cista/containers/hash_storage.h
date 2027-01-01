@@ -18,6 +18,7 @@
 #include "cista/engine/ctrl_bytes.h"
 #include "cista/exception.h"
 #include "cista/hash.h"
+#include "cista/huge_pages.h"
 #include "cista/type_traits.h"
 
 namespace cista {
@@ -766,6 +767,7 @@ struct hash_storage {
     if (entries == nullptr) {
       throw_exception(std::bad_alloc{});
     }
+    use_huge_pages(entries, block_size(capacity));
 #if defined(CISTA_ZERO_OUT)
     std::memset(static_cast<void*>(entries), 0, block_size(capacity));
 #endif
