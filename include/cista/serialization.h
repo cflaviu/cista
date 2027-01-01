@@ -109,6 +109,12 @@ struct pointer_tables {
   bool has_offsets_{false};
   cista::raw::hash_map<void const*, offset_t> offsets_;
   range_table vector_ranges_;
+
+  // Out of line: most buffers do not need the table. If its code is a part of
+  // the functions that save, the compiler keeps less of them in registers.
+  CISTA_NEVER_INLINE void add_offset(void const* ptr, offset_t const pos) {
+    offsets_.emplace(ptr, pos);
+  }
 };
 
 template <>
@@ -184,7 +190,7 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
     if (!this->has_offsets_) {
       this->has_offsets_ = true;
       this->objects_.for_each([&](pending_offset const& o) {
-        this->offsets_.emplace(o.origin_ptr_, o.pos_);
+        this->add_offset(o.origin_ptr_, o.pos_);
       });
     }
     if (!this->offsets_.empty()) {
@@ -254,7 +260,7 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
 
   CISTA_FORCE_INLINE void add_object(void const* ptr, offset_t const pos) {
     if (this->has_offsets_) {
-      this->offsets_.emplace(ptr, pos);
+      this->add_offset(ptr, pos);
     } else {
       this->objects_.emplace_back(ptr, pos);
     }
@@ -3341,14 +3347,20 @@ bool is_root_as_predicted(std::uint8_t const* from, std::uint8_t const* to,
 template <typename Ctx, typename T>
 void deserialize_all(Ctx const& c, T* el) {
   deserialize(c, el);
+  // Most data has no tasks: with this check, the compiler leaves run_tasks()
+  // out of the functions that load.
   if constexpr (is_mode_disabled(Ctx::MODE, mode::UNCHECKED)) {
-    run_tasks(c, c.tasks_);
+    if (!c.tasks_.empty()) {
+      run_tasks(c, c.tasks_);
+    }
   }
   if constexpr (is_mode_enabled(Ctx::MODE,
                                 mode::DEEP_CHECK | mode::_PHASE_II)) {
     c.is_following_ptrs_ = true;
     c.unclaimed_ = c.buffer_size();
-    run_tasks(c, c.ptrs_);
+    if (!c.ptrs_.empty()) {
+      run_tasks(c, c.ptrs_);
+    }
   }
 }
 

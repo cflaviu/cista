@@ -1004,6 +1004,13 @@ of member has one ordinary function instead: forced inlining would make them 2 t
 times as slow to compile. `buf::write` only appends without zero-filling from 256 bytes
 on, because the call costs more than it saves for less.
 
+The code for rare cases must not get into these functions: then the compiler has to keep in
+memory what it could keep in registers, which makes the usual case up to 26% slower at
+`-O3`. What is inlined depends on the size of all functions involved, so changes in a
+container can have this effect, too. Therefore, inserting into the table for pointers that
+do not wait is out of line, and the tasks of deeply nested data are only started if there
+are any.
+
 ## 11. Performance
 
 Measured on 2027-01-01 at commit `d0a162d` on an AMD Ryzen 7 7840HS with GCC 16.2, against
