@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -924,4 +925,28 @@ TEST_CASE("erase at every position") {
       [](std::uint32_t const i) { return counted{i}; },
       [](counted const& x, std::uint32_t const i) { return x.x_ == i; });
   CHECK(counted::n_ == 0);
+}
+
+// Blocks of 4 MB or more may consist of pages of 2 MB.
+TEST_CASE("vector: grow to a large block") {
+  auto numbers = cista::offset::vector<std::uint64_t>{};
+  auto strings = cista::raw::vector<cista::raw::string>{};
+  constexpr auto const n = 600'000U;
+  for (auto i = 0U; i != n; ++i) {
+    numbers.push_back(i);
+    strings.emplace_back(std::to_string(i));
+  }
+  auto const copy = numbers;
+  auto const more =
+      cista::raw::vector<std::uint64_t>(n + 1U, std::uint64_t{7U});
+  auto n_wrong = 0U;
+  for (auto i = 0U; i != n; ++i) {
+    n_wrong += numbers[i] != i || copy[i] != i || more[i] != 7U ||
+                       strings[i] != std::string_view{std::to_string(i)}
+                   ? 1U
+                   : 0U;
+  }
+  CHECK(n_wrong == 0U);
+  CHECK(copy == numbers);
+  CHECK(more.size() == n + 1U);
 }
