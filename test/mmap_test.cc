@@ -355,6 +355,25 @@ TEST_CASE("mmap_vec move assignment closes the old file") {
   CHECK(std::remove(B) == 0);
 }
 
+// The destructor does not write to the disk. For a file that is already closed,
+// another mapping can do that.
+TEST_CASE("mmap: sync a file that has been closed") {
+  constexpr auto const FILENAME = "mmap_sync_later.bin";
+  auto const content = std::string(100'001U, 'x');
+  {
+    auto m = cista::mmap{FILENAME};
+    m.resize(content.size());
+    std::memcpy(m.data(), content.data(), content.size());
+  }
+  {
+    auto m = cista::mmap{FILENAME, cista::mmap::protection::MODIFY};
+    CHECK_NOTHROW(m.sync());
+    CHECK(m.view() == content);
+  }
+  CHECK(std::filesystem::file_size(FILENAME) == content.size());
+  CHECK(std::remove(FILENAME) == 0);
+}
+
 // When the mapping is destroyed, the file has its final size and content.
 // Nobody has to call sync() to read it. The sizes are below, at and above those
 // at which the mapping grows.

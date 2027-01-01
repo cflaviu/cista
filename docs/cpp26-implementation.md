@@ -463,6 +463,13 @@ classes do not inherit the hook.
 - **Wide strings:** the characters of `u16string` and `u32string` are aligned in the
   buffer. This changes only buffers in which they landed on a misaligned offset, and
   those failed the alignment check on load.
+- **`cista::mmap`:** the destructor no longer waits until the content is on the disk, which
+  took most of the time to save. Every program still sees the complete file at once, and
+  the system writes it to the disk some time later, as with `cista::file`. But after a power
+  failure or a crash of the system, the file can be incomplete. Call `sync()` before the
+  mapping is destroyed if this matters. For `cista::mmap_vec`, this is `v.mmap_.sync()`.
+  `cista::write()` has no mapping to call it for: map the file again with
+  `protection::MODIFY`, and call `sync()` for that.
 - **`rtree`:** entries that are not in use are written like empty ones, with their
   coordinates, and freed nodes are cleared, so that deleted data does not reach a
   buffer. This does not include `mm_rtree` (section 13).
