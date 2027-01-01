@@ -15,12 +15,9 @@ strings save 26000000
 strings-shuffled save 26000000
 # Not on purpose, only known since these workloads exist. Remove the limit when
 # the cause is gone.
-#   - Clearing padding writes every gap on its own. It takes half the time of
-#     master, but more instructions.
 #   - A mapped file is not saved to directly, like a buffer. Most of its time is
 #     spent in the system.
 #   - Pointers into indexed vectors: up to 9 % more at -O3 in C++17.
-padded-zero-padding save 95000000
 recs-mmap save 4600000
 indexed-vectors save 105000000
 indexed-vectors-in-turns save 113000000

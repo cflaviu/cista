@@ -58,7 +58,12 @@ struct derived : base {
 template <typename T, typename Init>
 cista::byte_buf serialize_on(int const fill, Init&& init) {
   alignas(T) unsigned char mem[sizeof(T)];
-  std::memset(mem, fill, sizeof(T));
+  // volatile: otherwise, the compiler may leave this out, because an object
+  // that is created later has no value before.
+  auto volatile* const bytes = mem;
+  for (auto i = std::size_t{0U}; i != sizeof(T); ++i) {
+    bytes[i] = static_cast<unsigned char>(fill);
+  }
   auto* el = new (mem) T;
   init(*el);
   auto buf = cista::serialize<kMode>(*el);
@@ -205,6 +210,14 @@ struct with_arrays {  // more than 64 bytes, gaps in the elements of an array
 struct alignas(16) aligned {  // 12 bytes of padding at the end
   std::uint32_t a_;
 };
+struct alignas(16) gaps_of_8_bytes {
+  std::uint64_t a_;
+  alignas(16) std::uint64_t b_;
+};
+struct alignas(32) large_gaps {  // 24 and 31 bytes
+  std::uint64_t a_;
+  alignas(32) std::uint8_t b_;
+};
 struct without_gap {
   std::uint32_t a_, b_;
 };
@@ -268,6 +281,11 @@ void check_all_types() {
                                        {offsetof(with_arrays, c_), 8U, 6U},
                                        {offsetof(with_arrays, d_), 1U, 9U}});
   check_every_byte<Mode, aligned>({{offsetof(aligned, a_), 4U, 1U}});
+  check_every_byte<Mode, gaps_of_8_bytes>(
+      {{offsetof(gaps_of_8_bytes, a_), 8U, 1U},
+       {offsetof(gaps_of_8_bytes, b_), 8U, 1U}});
+  check_every_byte<Mode, large_gaps>(
+      {{offsetof(large_gaps, a_), 8U, 1U}, {offsetof(large_gaps, b_), 1U, 1U}});
   check_every_byte<Mode, without_gap>({{offsetof(without_gap, a_), 4U, 1U},
                                        {offsetof(without_gap, b_), 4U, 1U}});
 }
