@@ -965,7 +965,7 @@ glibc bypasses the caches. This can take three times as long if the target is le
 700 bytes ahead of the source modulo 4096, and here it usually is. From 4 MB on, a
 `cista::buf`, a `cista::buffer`, vectors and hash tables ask Linux for pages of 2 MB
 (`huge_pages.h`): with pages of 4 kB, the page faults of new memory take longer than writing
-the data. A vector that grows to 20 million numbers takes 61 instead of 269 ms.
+the data. A vector that grows to 20 million numbers takes 43 instead of 203 ms.
 
 **Hash tables.** Saving and loading read eight control bytes at a time
 (`engine/ctrl_bytes.h`).
