@@ -92,6 +92,19 @@ template <typename T>
 inline constexpr bool bitwise_equal_v = false;
 #endif
 
+// Two strings of the same one-byte characters can be compared with memcmp.
+// (char and unsigned char are not the same: only one of them can be negative.)
+template <typename A, typename B>
+constexpr bool is_same_byte_string() {
+  if constexpr (std::is_class_v<A> && std::is_class_v<B> &&
+                is_string_like_v<A> && is_string_like_v<B>) {
+    return std::is_same_v<typename A::value_type, typename B::value_type> &&
+           sizeof(typename A::value_type) == 1U;
+  } else {
+    return false;
+  }
+}
+
 }  // namespace detail
 
 template <typename T>
@@ -115,6 +128,10 @@ struct equal_to {
     } else if constexpr (has_seeded_hash_v<Type> &&
                          std::is_same_v<Type, Type1>) {
       return a == b;
+    } else if constexpr (detail::is_same_byte_string<Type, Type1>()) {
+      auto const size = a.size();
+      return size == b.size() &&
+             (size == 0U || std::memcmp(a.data(), b.data(), size) == 0);
     } else if constexpr (is_iterable_v<Type> && is_iterable_v<Type1>) {
       using std::begin;
       using std::end;

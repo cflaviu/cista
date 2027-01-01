@@ -915,6 +915,12 @@ of 4 kB, the page faults of new memory take longer than writing the data.
 **Hash tables.** Saving and loading read eight control bytes at a time
 (`engine/ctrl_bytes.h`).
 
+**Strings.** A short string does not store its size: `size()` looks for the first 0, in two
+steps of eight bytes (little endian, characters of one byte). `==` of two short strings first
+compares their 16 bytes. If these are different, it compares the texts, because the bytes
+behind the end can be anything. `cista::equal_to`, which the hash tables use, compares strings
+of the same one-byte characters with `memcmp`.
+
 **Non-owning pointers** (`engine/pointer_table.h`). In a buffer, they are resolved after
 everything else has been saved. Then the number of objects is known, so the table that
 finds them gets its final size at once. And the next pointers are known, so their places
