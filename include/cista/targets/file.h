@@ -165,21 +165,23 @@ struct file {
                                 : curr_offset;
     }
 
-    std::uint8_t const buf[16U] = {0U};
-    auto const num_padding_bytes = static_cast<DWORD>(curr_offset - size_);
-    if (num_padding_bytes != 0U) {
-      verify(num_padding_bytes < 16U, "invalid padding size");
+    // Fills the gap in front of the object, which can have any size.
+    static constexpr std::uint8_t const zeros[4096U] = {};
+    while (size_ != curr_offset) {
+      auto const num_padding_bytes =
+          static_cast<DWORD>(std::min(curr_offset - size_, sizeof(zeros)));
       OVERLAPPED overlapped{};
       overlapped.Offset = static_cast<std::uint32_t>(size_);
 #ifdef _WIN64
       overlapped.OffsetHigh = static_cast<std::uint32_t>(size_ >> 32u);
 #endif
       DWORD bytes_written = {0};
-      verify(WriteFile(f_, buf, num_padding_bytes, &bytes_written, &overlapped),
-             "write padding error");
+      verify(
+          WriteFile(f_, zeros, num_padding_bytes, &bytes_written, &overlapped),
+          "write padding error");
       verify(bytes_written == num_padding_bytes,
              "write padding error bytes written");
-      size_ = curr_offset;
+      size_ += num_padding_bytes;
     }
 
     constexpr auto block_size = 8192u;
