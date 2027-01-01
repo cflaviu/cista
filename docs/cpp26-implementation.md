@@ -826,6 +826,15 @@ blocks that the elements of a vector own are anywhere in memory, and the process
 know which one is next. So the blocks of the next 16 elements are loaded together. This
 would only cost time for blocks in order, so two samples per 16 elements decide.
 
+If the elements in such a block own blocks, too (a vector of structs with a vector of
+strings each), the engine also looks into the block of the element that comes 6 elements
+later, and loads what its first 16 elements own. Here, one sample per 64 elements decides.
+It asks for more: the inner blocks must also be far from the vector that they belong to.
+If they are close to it, another loop over a few elements takes longer than it saves. A
+`unique_ptr` has only one element, so this does not apply to it. Nothing is read that
+`serialize()` does not read anyway: no skipped members, and no containers that a function of
+yours saves.
+
 **Predicting where the blocks are** (`engine/predict.h`). `serialize()` writes the memory
 blocks one after the other, in the order in which `deserialize()` visits them. So the
 loader knows where each block has to start. If every pointer agrees and no block ends

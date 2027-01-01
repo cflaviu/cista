@@ -27,6 +27,12 @@
 #define CISTA_TEST_WRITES_TO_MEMORY 0
 #endif
 
+#if CISTA_HAS_REFLECTION
+#define CISTA_TEST_ATTRIBUTE(name) [[= cista::attr::name]]
+#else
+#define CISTA_TEST_ATTRIBUTE(name)
+#endif
+
 namespace data = cista::offset;
 
 namespace {
@@ -370,7 +376,8 @@ TEST_CASE("the same bytes for every target: scattered blocks in two levels") {
     data::vector<data::string> texts_;
     data::unique_ptr<item> item_;
   };
-  for (auto const n : {1U, 5U, 6U, 7U, 8U, 16U, 17U, 50U}) {
+  for (auto const n : {1U,  5U,  6U,  7U,  8U,  16U, 17U, 21U, 22U, 23U, 24U,
+                       32U, 33U, 38U, 39U, 50U, 64U, 65U, 70U, 71U, 90U}) {
     auto x = data::vector<owner>{};
     for (auto i = 0U; i != n; ++i) {
       auto const order = i * 7U % n;
@@ -387,6 +394,68 @@ TEST_CASE("the same bytes for every target: scattered blocks in two levels") {
     }
     check_targets<cista::mode::NONE>(x);
     check_targets<cista::mode::SERIALIZE_BIG_ENDIAN>(x);
+  }
+}
+
+// Only the function below knows what el_ of such a vector is: no address.
+namespace handles {
+struct handle {
+  data::string text_;
+};
+template <typename Ctx>
+void serialize(Ctx& c, data::vector<handle> const*, cista::offset_t const pos) {
+  using Type = data::vector<handle>;
+  c.write(pos + cista_member_offset(Type, el_), cista::NULLPTR_OFFSET);
+  c.write(pos + cista_member_offset(Type, used_size_), Type::size_type{0U});
+  c.write(pos + cista_member_offset(Type, allocated_size_),
+          Type::size_type{0U});
+  c.write(pos + cista_member_offset(Type, self_allocated_), false);
+}
+}  // namespace handles
+
+// Nobody may read the elements of a container that has a function of its own,
+// or that is not saved at all: not even to load something ahead.
+TEST_CASE("save scattered blocks next to containers that cannot be read") {
+  struct CISTA_TEST_ATTRIBUTE(reflect) owner {
+    data::vector<data::string> texts_;
+    data::vector<handles::handle> handles_;
+    CISTA_TEST_ATTRIBUTE(skip) data::vector<data::string> skipped_;
+  };
+  constexpr auto const kSize = 200U;
+  auto texts = std::vector<data::string>{};
+  for (auto i = 0U; i != 37U * kSize; ++i) {
+    texts.emplace_back(text(30U + i % 9U));
+  }
+  auto x = data::vector<owner>{};
+  for (auto i = 0U; i != kSize; ++i) {
+    x.emplace_back();
+    x.back().texts_.emplace_back(std::move(texts[i * 1009U % texts.size()]));
+  }
+  auto const set_invalid = [&](bool const invalid) {
+    for (auto& o : x) {
+      auto const n = invalid ? 3U : 0U;
+      o.handles_.used_size_ = n;
+      o.handles_.el_ =
+          invalid ? reinterpret_cast<handles::handle*>(std::uintptr_t{8U})
+                  : nullptr;
+#if CISTA_HAS_REFLECTION
+      o.skipped_.used_size_ = n;
+      o.skipped_.el_ = invalid
+                           ? reinterpret_cast<data::string*>(std::uintptr_t{8U})
+                           : nullptr;
+#endif
+    }
+  };
+  set_invalid(true);
+  auto buf = cista::serialize(x);
+  set_invalid(false);
+
+  auto const* const y = cista::deserialize<data::vector<owner>>(buf);
+  REQUIRE(y->size() == kSize);
+  for (auto i = 0U; i != kSize; ++i) {
+    CHECK((*y)[i].texts_[0U] == x[i].texts_[0U]);
+    CHECK((*y)[i].handles_.empty());
+    CHECK((*y)[i].skipped_.empty());
   }
 }
 
