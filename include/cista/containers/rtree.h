@@ -236,7 +236,19 @@ struct basic_rtree {
     std::uint32_t choose_least_enlargement(rect const& insert_rect) const {
       auto j = 0U;
       auto j_enlarge = kInfinity;
-      for (auto i = 0U; i < count_; i++) {
+      auto i = 0U;
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        auto least =
+            detail::least_enlargement{insert_rect.numbers(), kInfinity};
+        for (; i + 4U <= count_; i += 4U) {
+          least.add_4(rects_[i].numbers());
+        }
+        j = least.index();
+        j_enlarge = least.value();
+      }
+#endif
+      for (; i < count_; i++) {
         // calculate the enlarged area
         auto const uarea = rects_[i].united_area(insert_rect);
         auto const area = rects_[i].area();

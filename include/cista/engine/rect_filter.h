@@ -87,6 +87,73 @@ struct rect_filter {
   __m128 limits_;
 };
 
+// Finds the rectangle whose area grows least if it has to contain r, too: the
+// first one, if there are several. There are no branches, because nobody can
+// predict which of them it is. All numbers are the ones of rect::united_area()
+// and rect::area(), bit by bit.
+struct least_enlargement {
+  least_enlargement(float const* const r, float const limit) noexcept
+      : min_0_{_mm_set1_ps(r[0])},
+        min_1_{_mm_set1_ps(r[1])},
+        max_0_{_mm_set1_ps(r[2])},
+        max_1_{_mm_set1_ps(r[3])},
+        values_{_mm_set1_ps(limit)},
+        indices_{_mm_setzero_ps()},
+        next_{_mm_set_ps(3.0F, 2.0F, 1.0F, 0.0F)} {}
+
+  CISTA_FORCE_INLINE void add_4(float const* const r) noexcept {
+    auto const a = _mm_loadu_ps(r);
+    auto const b = _mm_loadu_ps(r + 4);
+    auto const c = _mm_loadu_ps(r + 8);
+    auto const d = _mm_loadu_ps(r + 12);
+    auto const ab_min = _mm_unpacklo_ps(a, b);  // a0 b0 a1 b1
+    auto const cd_min = _mm_unpacklo_ps(c, d);
+    auto const ab_max = _mm_unpackhi_ps(a, b);
+    auto const cd_max = _mm_unpackhi_ps(c, d);
+    auto const min_0 = _mm_movelh_ps(ab_min, cd_min);
+    auto const min_1 = _mm_movehl_ps(cd_min, ab_min);
+    auto const max_0 = _mm_movelh_ps(ab_max, cd_max);
+    auto const max_1 = _mm_movehl_ps(cd_max, ab_max);
+
+    // If one of both is not a number, _mm_max_ps() and _mm_min_ps() return the
+    // second one. std::max(x, y) and std::min(x, y) return x.
+    auto const united = _mm_mul_ps(
+        _mm_sub_ps(_mm_max_ps(max_0_, max_0), _mm_min_ps(min_0_, min_0)),
+        _mm_sub_ps(_mm_max_ps(max_1_, max_1), _mm_min_ps(min_1_, min_1)));
+    auto const area =
+        _mm_mul_ps(_mm_sub_ps(max_0, min_0), _mm_sub_ps(max_1, min_1));
+    auto const x = _mm_sub_ps(united, area);
+
+    auto const is_less = _mm_cmplt_ps(x, values_);
+    values_ = select(is_less, x, values_);
+    indices_ = select(is_less, next_, indices_);
+    next_ = _mm_add_ps(next_, _mm_set1_ps(4.0F));
+  }
+
+  float value() const noexcept { return _mm_cvtss_f32(least_of_4(values_)); }
+
+  std::uint32_t index() const noexcept {
+    auto const x = least_of_4(values_);
+    auto const is_least =
+        _mm_cmpeq_ps(values_, _mm_shuffle_ps(x, x, _MM_SHUFFLE(0, 0, 0, 0)));
+    return static_cast<std::uint32_t>(_mm_cvttss_si32(
+        least_of_4(select(is_least, indices_, _mm_set1_ps(1e9F)))));
+  }
+
+  CISTA_FORCE_INLINE static __m128 select(__m128 const mask, __m128 const a,
+                                          __m128 const b) noexcept {
+    return _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b));
+  }
+
+  CISTA_FORCE_INLINE static __m128 least_of_4(__m128 const x) noexcept {
+    auto const y = _mm_min_ps(x, _mm_movehl_ps(x, x));
+    return _mm_min_ss(y, _mm_shuffle_ps(y, y, _MM_SHUFFLE(1, 1, 1, 1)));
+  }
+
+  __m128 min_0_, min_1_, max_0_, max_1_;
+  __m128 values_, indices_, next_;  // the index as a number
+};
+
 // Like std::min() and std::max() for each number: if one of both is not a
 // number, r stays as it is.
 CISTA_FORCE_INLINE void expand_rect(float* const r,
