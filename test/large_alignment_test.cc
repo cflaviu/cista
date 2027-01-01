@@ -121,6 +121,17 @@ void check_growing() {
   }
 }
 
+// resize(n, x) takes x by value. MSVC rejects this for very large alignments,
+// and for 32 bits (C2719).
+template <typename T>
+constexpr bool can_pass_by_value() {
+#ifdef _MSC_VER
+  return sizeof(void*) == 8U && alignof(T) <= 64U;
+#else
+  return true;
+#endif
+}
+
 template <typename Vec>
 void check_new_memory() {
   using T = typename Vec::value_type;
@@ -136,12 +147,11 @@ void check_new_memory() {
     resized.resize(4U * n);
     CHECK(is_aligned(resized.back()));
 
-// Takes the element by value, which MSVC may reject for 32 bits (C2719).
-#ifndef _M_IX86
-    auto filled = Vec{};
-    filled.resize(n, make<T>(3U));
-    check_values(filled, std::vector<std::uint32_t>(n, 3U));
-#endif
+    if constexpr (can_pass_by_value<T>()) {
+      auto filled = Vec{};
+      filled.resize(n, make<T>(3U));
+      check_values(filled, std::vector<std::uint32_t>(n, 3U));
+    }
   }
 }
 
