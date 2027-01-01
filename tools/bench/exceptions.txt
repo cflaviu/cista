@@ -7,17 +7,20 @@
 #     instructions, but not more time. On some machines, master still executes
 #     more, because it fills 4.8 MB with zeros first. That counts as 4.8 million
 #     instructions or as 0.3 million, depending on the machine's memset.
+#   - Pointers into indexed vectors are found in sorted arrays instead of a
+#     std::map: fewer cache misses, a quarter to a half of the time. If the
+#     vectors are not in ascending order, this takes up to 20 % more
+#     instructions. The order depends on the heap.
 # workload operation max_instructions
 rtree load 1500000
 rtree save 40000000
 rtree-file save 3000000
 strings save 26000000
 strings-shuffled save 26000000
+indexed-vectors save 100000000
+indexed-vectors-in-turns save 130000000
 # Not on purpose, only known since these workloads exist. Remove the limit when
 # the cause is gone.
 #   - A mapped file is not saved to directly, like a buffer. Most of its time is
 #     spent in the system.
-#   - Pointers into indexed vectors: up to 9 % more at -O3 in C++17.
 recs-mmap save 4600000
-indexed-vectors save 105000000
-indexed-vectors-in-turns save 113000000

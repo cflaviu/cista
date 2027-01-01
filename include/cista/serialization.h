@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -33,6 +32,7 @@
 #include "cista/engine/pointer_table.h"
 #include "cista/engine/predict.h"
 #include "cista/engine/prefetch.h"
+#include "cista/engine/range_table.h"
 #include "cista/engine/save_analysis.h"
 #include "cista/engine/visited_objects.h"
 #include "cista/exception.h"
@@ -59,24 +59,6 @@ namespace cista {
 // =============================================================================
 // SERIALIZE
 // -----------------------------------------------------------------------------
-struct vector_range {
-  bool contains(void const* begin, void const* ptr) const noexcept {
-    auto const ptr_int = reinterpret_cast<uintptr_t>(ptr);
-    auto const from = reinterpret_cast<uintptr_t>(begin);
-    auto const to =
-        reinterpret_cast<uintptr_t>(begin) + static_cast<uintptr_t>(size_);
-    return ptr_int >= from && ptr_int < to;
-  }
-
-  offset_t offset_of(void const* begin, void const* ptr) const noexcept {
-    return start_ + static_cast<offset_t>(reinterpret_cast<uintptr_t>(ptr) -
-                                          reinterpret_cast<uintptr_t>(begin));
-  }
-
-  offset_t start_;
-  std::size_t size_;
-};
-
 namespace detail {
 
 // Bytes that belong to other members although they lie inside the object that
@@ -122,7 +104,7 @@ struct pointer_tables {
   // objects_, and it gets all further objects.
   bool has_offsets_{false};
   cista::raw::hash_map<void const*, offset_t> offsets_;
-  std::map<void const*, vector_range> vector_ranges_;
+  range_table vector_ranges_;
 };
 
 template <>
@@ -200,10 +182,12 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
         this->offsets_.emplace(o.origin_ptr_, o.pos_);
       });
     }
-    if (auto const it = this->offsets_.find(ptr_cast(ptr));
-        it != end(this->offsets_)) {
-      write(pos, convert_endian<MODE>(it->second - pos));
-      return true;
+    if (!this->offsets_.empty()) {
+      if (auto const it = this->offsets_.find(ptr_cast(ptr));
+          it != end(this->offsets_)) {
+        write(pos, convert_endian<MODE>(it->second - pos));
+        return true;
+      }
     }
     if (auto const offset = resolve_vector_range_ptr(ptr); offset.has_value()) {
       write(pos, convert_endian<MODE>(*offset - pos));
@@ -256,17 +240,7 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
 
   template <typename Ptr>
   std::optional<offset_t> resolve_vector_range_ptr(Ptr ptr) {
-    if (this->vector_ranges_.empty()) {
-      return std::nullopt;
-    }
-    auto const vec_it = this->vector_ranges_.upper_bound(ptr);
-    if (vec_it == begin(this->vector_ranges_)) {
-      return std::nullopt;
-    }
-    auto const pred = std::prev(vec_it);
-    return pred->second.contains(pred->first, ptr)
-               ? std::make_optional(pred->second.offset_of(pred->first, ptr))
-               : std::nullopt;
+    return this->vector_ranges_.offset_of(ptr_cast(ptr));
   }
 
   std::uint64_t checksum(offset_t const from) const noexcept {

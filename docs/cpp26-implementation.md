@@ -946,6 +946,13 @@ everything else has been saved. Then the number of objects is known, so the tabl
 finds them gets its final size at once. And the next pointers are known, so their places
 in the table are loaded into the cache ahead.
 
+**Pointers into indexed vectors** (`engine/range_table.h`) cannot wait: if an element is saved
+a second time later, the first copy counts. The elements are not saved one by one, so the
+pointer is found by the memory of its vector. As long as the vectors come in ascending order of
+their addresses, they are in one sorted array. All others are collected in small sorted arrays,
+which are merged from time to time. Searching an array needs far fewer cache lines than the
+`std::map` that was used before, and no branch depends on the addresses.
+
 `CISTA_COLD` keeps the functions that only throw out of line. The functions that save and
 load a single value are forced inline (`CISTA_FORCE_INLINE`), as in Cista++ `master`;
 `CISTA_NO_FORCE_INLINE` turns that off. In structs with more than 16 members, each type
@@ -1115,6 +1122,7 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `equality_test.cc` | `equal_to` and the operators of strings compare values, not memory: padding, NaN, -0.0, offset pointers, bytes behind the end of a string |
 | `hash_table_copy_test.cc` | A copied hash table is independent, has the same entries and the capacity of a new table with these entries |
 | `zero_padding_test.cc` | `ZERO_PADDING` clears every byte of padding and no other one |
+| `range_table_test.cc` | The table of indexed vectors agrees with a `std::map`, for any order, overlap and equal addresses |
 | `pointer_table_test.cc` | Pointers that are resolved at the end find the same objects as pointers that are resolved at once |
 | `ctrl_bytes_test.cc` | Reading eight control bytes at a time gives the same result as reading one, for every value at every position |
 | `prediction_test.cc` | Whatever is loaded with the prediction passes the usual checks, too: with every byte of several buffers changed. Valid buffers in another order are still loaded |
@@ -1265,6 +1273,7 @@ Paths are relative to `include/cista/`.
 | `engine/predict.h` | Predicting where the blocks are |
 | `engine/byte_order.h` | Converting whole structs to another byte order, and clearing their padding |
 | `engine/pointer_table.h` | Resolving non-owning pointers at the end |
+| `engine/range_table.h` | Finding the indexed vector that a pointer points into |
 | `engine/visited_objects.h` | Which objects `DEEP_CHECK` has already visited |
 | `engine/ctrl_bytes.h` | The control bytes of hash tables, eight at a time |
 | `engine/padding.h` | Padding of `cista_members()` types |
