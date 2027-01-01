@@ -210,6 +210,8 @@ struct file {
 
   void start_caching() {}
 
+  bool can_change_quickly() const noexcept { return false; }
+
   void flush() {}
 
   HANDLE f_{nullptr};
@@ -284,7 +286,7 @@ struct file_cache {
   };
 
   file_cache(int const fd, bool const is_readable)
-      : fd_{fd}, is_readable_{is_readable} {}
+      : is_readable_{is_readable}, fd_{fd} {}
 
   ~file_cache() {
     while (arrays_ != nullptr) {
@@ -420,6 +422,8 @@ struct file_cache {
     }
     return success;
   }
+
+  bool is_readable_;
 
 private:
   static constexpr auto const kCacheLine = std::size_t{64U};
@@ -650,7 +654,6 @@ private:
   }
 
   int fd_;
-  bool is_readable_;
   std::unique_ptr<std::uint8_t[]> part_;  // see write_large()
   std::size_t time_{0U};
   std::size_t last_block_{0U};  // the one that append() used last
@@ -828,6 +831,11 @@ struct file {
       cache_ = std::make_unique<detail::file_cache>(
           fd(), (flags & O_ACCMODE) == O_RDWR);
     }
+  }
+
+  // True if it costs little to change something that was written long ago.
+  bool can_change_quickly() const noexcept {
+    return cache_ != nullptr && cache_->is_readable_;
   }
 
   void stop_caching() {
