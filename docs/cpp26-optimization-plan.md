@@ -1,6 +1,6 @@
 # Where Wirebuf can still get faster: findings and plan
 
-**Status:** reviewed for regressions, phases 0 and 1 are done ·
+**Status:** reviewed for regressions, phases 0, 1 and 2 are done ·
 **Measured:** 2027-01-01 at commit `b02ef25`,
 GCC 16.2, `-O2`, C++26 with reflection, AMD Ryzen 7 7840HS · **Builds on:**
 [performance report](cpp26-performance-report.md),
@@ -328,10 +328,10 @@ have a limit in `exceptions.txt` until they are fixed.
 
 | Workload | Instructions, against `master` | Time | Step |
 |---|---:|---:|---|
-| `padded-zero-padding` | +30% (`-O2`), +70% in C++17 | half | phase 2, steps 2 and 3 |
+| `padded-zero-padding` | +30% (`-O2`), +70% in C++17 | half | phase 2, steps 2 and 3: done, limit removed |
 | `recs-mmap` | +11% (`-O3`) | same | phase 3, step 2: 3× faster, limit stays |
-| `indexed-vectors` | +6% (`-O3`, C++17) | same | phase 2, step 4: 3× faster, limit rises |
-| `indexed-vectors-in-turns` | +9% (`-O3`, C++17) | same | phase 2, step 4: 1.5× faster, limit rises |
+| `indexed-vectors` | +6% (`-O3`, C++17) | same | phase 2, step 4: done, 4× faster, limit stays |
+| `indexed-vectors-in-turns` | +9% (`-O3`, C++17) | same | phase 2, step 4: done, 2.5× faster, limit stays |
 
 Section 3.11 has the causes, and two more operations: `recs load` and `rtree-file save`.
 
@@ -375,7 +375,7 @@ time as before: loading `one-pointer-deep-check` (38 to 56 instructions more) an
 
 **Not tested:** MSVC and 32 bits, which are only in the CI.
 
-### Phase 2: Saving, and what is behind `master`
+### Phase 2: Saving, and what is behind `master` (done)
 
 1. Second level of prefetching, with sampling (3.4)
 2. Write zeros at once, for C++17 (3.11)
@@ -388,6 +388,60 @@ time as before: loading `one-pointer-deep-check` (38 to 56 instructions more) an
 executes at most 2% more instructions. `padded-zero-padding` has no limit in `exceptions.txt` any
 more. In C++17 at `-O3`, loading `recs` takes no longer than with `master`. Step 4 only stays if
 both workloads with indexed vectors get faster in the complete benchmark.
+
+**Result.** "Before" is commit `2a0b913`, the end of phase 1. Each workload ran on its own.
+
+| Benchmark | Before | After | Instructions |
+|---|---:|---:|---:|
+| `nested-strings save`, C++26 | 4.5 ms | 1.8 ms | 121% |
+| `nested-strings-shuffled save`, C++26 | 6.1 ms | 3.7 ms | 121% |
+| `padded-zero-padding save`, C++26 | 3.1 ms | 1.2 ms | 5% |
+| `padded-zero-padding save`, C++17 | 4.4 ms | 3.2 ms | 43% |
+| `indexed-vectors save`, C++26 | 41 ms | 9.3 ms | 98% |
+| `indexed-vectors-in-turns save`, C++26 | 16 ms | 6.6 ms | 85% |
+| `bools load`, C++26 | 0.84 ms | 0.05 ms | 6% |
+| `bools load`, C++17 | 2.5 ms | 0.05 ms | 2% |
+| `recs load`, C++17, `-O3` | 1.01 ms | 0.84 ms | 101% |
+
+Without another option, the numbers are for `-O2`. `deep-nesting` executes 0.2% more
+instructions. `recs load` at `-O3` takes 0.86 ms with `master`.
+
+**Rule 2:** these operations report `SLOWER`. Only `raw-pointers` takes longer, by about 1%.
+
+| Operation | Instructions | Why |
+|---|---:|---|
+| `nested-strings`, `nested-strings-shuffled save`, C++26 | +21 to 23% | the second level of prefetching |
+| `raw-pointers`, `raw-pointers-deep-check save`, C++26 | +1.6% | the same looks for scattered blocks; step 4 changed what the compiler keeps in registers |
+| `hash-map-strings save`, C++26, `-O3` | +1.8% | only in this benchmark file, not in a program of its own |
+| `indexed-vectors-in-turns save`, C++17 | +8 to 11% | only if the heap returns the vectors in another order |
+| `recs load`, C++17 | +1.3% | one prefetch for each element |
+
+**Different from the prototype:**
+
+- The second level of prefetching has to look at a sample of the blocks: if they are close to
+  their container, loading them ahead made saving 10 to 30% slower.
+- The sorted ranges are not one array, but one for vectors in ascending order and several small
+  ones for the others, which are merged. One array alone is slow if vectors and pointers take
+  turns.
+- Writing zeros at once only was faster at `-O3` when the other case, a context without a buffer,
+  was not inlined.
+- Prefetching when loading is not for raw pointers, for Clang and for elements of more than 256
+  bytes. There, it took up to 20% longer.
+- **Dropped:** the nodes of an `rtree` are still copied to a buffer that is filled with zeros.
+  Without the zeros, `rtree-file save` took 0.52 instead of 0.54 ms, which is not more than the
+  noise.
+- `vector<bool>` is checked in blocks in every build, not only with reflection: C++17 gains most.
+  A vector with a single `bool` can take 0.3 ns longer.
+
+**Tests:** every step has new cases. Deliberate mistakes in each step showed that the tests notice
+them. For step 6, 450,000 buffers with random changes gave the same results and messages before
+and after.
+
+**Single measurements can mislead.** The best time of one process differs by up to 20% from the
+next one, for the same program. Compare 20 or more processes of each version in turns. If only the
+code layout has changed, `strings save` at `-O3` still differs by 4% in both directions.
+
+**Not tested:** MSVC and 32 bits, which are only in the CI.
 
 ### Phase 3: Files
 
