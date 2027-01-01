@@ -815,8 +815,9 @@ template <typename Ctx, typename T>
 void serialize_elements(Ctx& c, T const* el, std::size_t const size,
                         offset_t const pos) {
   if constexpr (!ser_verbatim_v<Ctx, T>) {
+    auto ahead = prefetcher<Ctx, T>{};
     for (auto i = std::size_t{0U}; i != size; ++i) {
-      prefetch_after(c, el, i, size);
+      ahead.before(el, i, size);
       serialize(c, el + i,
                 pos + static_cast<offset_t>(i * serialized_size<T>()));
     }
@@ -845,8 +846,9 @@ void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t size,
   if constexpr (std::is_arithmetic_v<T> && has_byte_order_v<T>) {
     write_converted(c, pos, el, size);
   } else {
+    auto ahead = prefetcher<Ctx, T>{};
     for (auto i = std::size_t{0U}; i != size; ++i) {
-      prefetch_after(c, el, i, size);
+      ahead.before(el, i, size);
       auto const to = pos + static_cast<offset_t>(i * serialized_size<T>());
       std::memcpy(c.t_.addr(to), static_cast<void const*>(el + i),
                   serialized_size<T>());
