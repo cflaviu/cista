@@ -8,6 +8,7 @@
 #include <limits>
 #include <vector>
 
+#include "cista/bit_counting.h"
 #include "cista/cista_member_offset.h"
 #include "cista/containers/array.h"
 #include "cista/containers/mmap_vec.h"
@@ -62,6 +63,10 @@ struct basic_rtree {
   // See detail::rect_filter.
   static constexpr auto const kUseSse =
       CISTA_HAS_SSE != 0 && std::is_same_v<NumType, float> && Dims == 2U;
+
+  // In smaller nodes, testing one entry after the other is as fast, and faster
+  // if the search stops early.
+  static constexpr auto const kTestsManyAtOnce = kUseSse && MaxItems >= 64U;
 
   enum class kind : std::uint8_t { kLeaf, kBranch, kEndFreeList };
 
@@ -610,6 +615,13 @@ struct basic_rtree {
   template <typename Fn>
   bool node_search(node const& current_node, rect const& search_rect,
                    Fn&& fn) const {
+#if CISTA_HAS_SSE
+    if constexpr (kTestsManyAtOnce) {
+      return node_search_sse(
+          current_node, detail::rect_filter::intersects(search_rect.numbers()),
+          fn);
+    }
+#endif
     if (current_node.kind_ == kind::kLeaf) {
       for (auto i = 0U; i != current_node.count_; ++i) {
         if (current_node.rects_[i].intersects(search_rect)) {
@@ -631,6 +643,52 @@ struct basic_rtree {
     }
     return true;
   }
+
+#if CISTA_HAS_SSE
+  // Tests many entries at once, then visits those that pass: fn must not change
+  // the tree. This must not make a search slower that stops early. So the first
+  // entry of a leaf is tested alone, and those of a branch up to the first one
+  // that passes.
+  template <typename Fn>
+  bool node_search_sse(node const& n, detail::rect_filter const& filter,
+                       Fn& fn) const {
+    auto const size = static_cast<std::uint32_t>(n.count_);
+    auto const passes = [&](std::uint32_t const i) {
+      return filter.passes(n.rects_[i].numbers());
+    };
+    // Visits the entries from first on.
+    auto const visit_all = [&](std::uint32_t const first, auto&& visit) {
+      for (auto i = first; i < size; i += 64U) {
+        auto bits = filter.pass_n(n.rects_[i].numbers(),
+                                  std::min(size - i, std::uint32_t{64U}));
+        for (; bits != 0U; bits &= bits - 1U) {
+          if (!visit(i + trailing_zeros(bits))) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    if (n.kind_ == kind::kLeaf) {
+      auto const visit = [&](std::uint32_t const i) {
+        return static_cast<bool>(
+            fn(n.rects_[i].min_, n.rects_[i].max_, n.data_[i]));
+      };
+      return size == 0U || ((!passes(0U) || visit(0U)) && visit_all(1U, visit));
+    }
+
+    auto const visit = [&](std::uint32_t const i) {
+      return node_search_sse(get_node(n.children_[i]), filter, fn);
+    };
+    for (auto i = 0U; i != size; ++i) {
+      if (passes(i)) {
+        return visit(i) && visit_all(i + 1U, visit);
+      }
+    }
+    return true;
+  }
+#endif
 
   template <typename Fn>
   void search(coord_t const& min, coord_t const& max, Fn&& fn) const {

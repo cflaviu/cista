@@ -47,12 +47,41 @@ struct rect_filter {
     return _mm_movemask_ps(above_limit(r)) == 0;
   }
 
+  // Bit i is set if rectangle i of the four passes.
+  CISTA_FORCE_INLINE std::uint32_t pass_4(float const* const r) const noexcept {
+    auto const ab = any_of_pair(above_limit(r), above_limit(r + 4));
+    auto const cd = any_of_pair(above_limit(r + 8), above_limit(r + 12));
+    return static_cast<std::uint32_t>(_mm_movemask_ps(any_of_pair(ab, cd))) ^
+           0xFU;
+  }
+
+  // The same for n rectangles, at most 64.
+  CISTA_FORCE_INLINE std::uint64_t pass_n(
+      float const* r, std::uint32_t const n) const noexcept {
+    auto bits = std::uint64_t{0U};
+    auto i = std::uint32_t{0U};
+    for (; n - i >= 4U; i += 4U, r += 16) {
+      bits |= std::uint64_t{pass_4(r)} << i;
+    }
+    for (; i != n; ++i, r += 4) {
+      bits |= std::uint64_t{passes(r)} << i;
+    }
+    return bits;
+  }
+
   CISTA_FORCE_INLINE static __m128 negate_max(__m128 const x) noexcept {
     return _mm_xor_ps(x, _mm_set_ps(-0.0F, -0.0F, 0.0F, 0.0F));
   }
 
   CISTA_FORCE_INLINE __m128 above_limit(float const* const r) const noexcept {
     return _mm_cmpgt_ps(negate_max(_mm_loadu_ps(r)), limits_);
+  }
+
+  // For the results of two comparisons: a0 | a1, a2 | a3, b0 | b1, b2 | b3.
+  CISTA_FORCE_INLINE static __m128 any_of_pair(__m128 const a,
+                                               __m128 const b) noexcept {
+    return _mm_or_ps(_mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0)),
+                     _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1)));
   }
 
   __m128 limits_;
