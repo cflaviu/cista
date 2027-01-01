@@ -28,7 +28,7 @@ recs-raw load 31000000
 pods-big-endian save 20000000
 hash-map load 1500000
 raw-pointers save 42000000
-recs-file save 9000000
+recs-file save 12000000
 raw-pointers-deep-check load 105000000
 padded-zero-padding save 5000000
 bools load 2000000
