@@ -12,7 +12,8 @@
 //   values, so this also checks wire compatibility.
 //
 // "save" writes to a buffer that is used again, so it has enough memory. The
-// workloads "...-new-buffer" start with an empty one, "...-file" write a file.
+// workloads "...-new-buffer" start with an empty one, "...-file" write a file
+// and "...-mmap" a mapped file.
 //
 // Build: target cista-bench-runtime (CMake), once per backend.
 // Usage: cista-bench-runtime [--runs N] [--scale S] [--filter substring]
@@ -26,104 +27,18 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
-#if defined(__linux__)
-#include <linux/perf_event.h>
-#include <sys/ioctl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
-
-#if defined(__GLIBC__) || __has_include(<malloc.h>)
-#include <malloc.h>
-#endif
-
-#if __has_include(<valgrind/callgrind.h>)
-#include <valgrind/callgrind.h>
-#define BENCH_HAS_CALLGRIND 1
-#else
-#define BENCH_HAS_CALLGRIND 0
-#endif
-
 #include "cista/containers/rtree.h"
+#include "cista/mmap.h"
 #include "cista/serialization.h"
+
+#include "counter.h"
 
 namespace bench {
 
 namespace data = cista::offset;
-
-// ---- instruction counter ---------------------------------------------------
-
-struct instr_counter {
-  instr_counter() {
-#if defined(__linux__)
-    perf_event_attr pe{};
-    pe.type = PERF_TYPE_HARDWARE;
-    pe.size = sizeof(pe);
-    pe.config = PERF_COUNT_HW_INSTRUCTIONS;
-    pe.disabled = 1;
-    pe.exclude_kernel = 1;
-    pe.exclude_hv = 1;
-    fd_ = static_cast<int>(syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0));
-#endif
-  }
-  ~instr_counter() {
-#if defined(__linux__)
-    if (fd_ != -1) {
-      close(fd_);
-    }
-#endif
-  }
-  instr_counter(instr_counter const&) = delete;
-  instr_counter& operator=(instr_counter const&) = delete;
-
-  bool ok() const { return fd_ != -1; }
-
-  void start() {
-#if BENCH_HAS_CALLGRIND
-    CALLGRIND_TOGGLE_COLLECT;
-#endif
-#if defined(__linux__)
-    if (fd_ != -1) {
-      ioctl(fd_, PERF_EVENT_IOC_RESET, 0);
-      ioctl(fd_, PERF_EVENT_IOC_ENABLE, 0);
-    }
-#endif
-  }
-
-  long long stop() {
-#if BENCH_HAS_CALLGRIND
-    CALLGRIND_TOGGLE_COLLECT;
-#endif
-#if defined(__linux__)
-    if (fd_ != -1) {
-      ioctl(fd_, PERF_EVENT_IOC_DISABLE, 0);
-      long long count = 0;
-      if (read(fd_, &count, sizeof(count)) == sizeof(count)) {
-        return count;
-      }
-    }
-#endif
-    return -1;
-  }
-
-  // Under callgrind: writes what has been counted since the last call, for
-  // count_instructions.py. Does nothing otherwise.
-  static void dump(std::string const& workload, char const* operation,
-                   std::size_t const n) {
-#if BENCH_HAS_CALLGRIND
-    auto const label = workload + ' ' + operation + ' ' + std::to_string(n);
-    CALLGRIND_DUMP_STATS_AT(label.c_str());
-#else
-    (void)workload;
-    (void)operation;
-    (void)n;
-#endif
-  }
-
-  int fd_{-1};
-};
 
 std::uint64_t fnv(std::vector<std::uint8_t> const& b) {
   auto h = std::uint64_t{14695981039346656037ULL};
@@ -131,16 +46,6 @@ std::uint64_t fnv(std::vector<std::uint8_t> const& b) {
     h = (h ^ c) * 1099511628211ULL;
   }
   return h;
-}
-
-template <typename T>
-inline void do_not_optimize(T const& v) {
-#if defined(__GNUC__)
-  asm volatile("" : : "r,m"(v) : "memory");
-#else
-  static volatile auto sink = &v;
-  (void)sink;
-#endif
 }
 
 // ---- workloads
@@ -160,8 +65,8 @@ struct inner {
   double z;
 };
 
-// Workload types have no implicit padding, so that the output hash is the
-// same in every build (padding bytes are not deterministic).
+// Workload types have no implicit padding (but for "padded"), so that the
+// output hash is the same in every build (padding bytes are not deterministic).
 template <typename String, typename Tags>
 struct basic_rec {
   std::uint64_t id;
@@ -213,6 +118,43 @@ struct node {
 };
 struct graph {
   data::vector<data::unique_ptr<node>> nodes;
+};
+
+// Small vectors inside of a large one.
+struct names {
+  std::uint64_t id;
+  data::vector<data::string> v;
+};
+
+struct link {
+  std::uint64_t id;
+  data::ptr<inner> target;
+};
+struct links {
+  data::vector<data::indexed_vector<inner>> targets;
+  data::vector<link> v;
+};
+
+// Every element has its own indexed vector and pointers into it and into the
+// ones before: new targets and pointers take turns.
+struct group {
+  data::indexed_vector<inner> targets;
+  data::vector<data::ptr<inner>> links;
+};
+
+// Much content, and only one pointer to check.
+struct large_content {
+  data::vector<std::uint64_t> content;
+  data::unique_ptr<inner> target;
+  data::ptr<inner> link;
+};
+
+// The only type with implicit padding, for the mode that clears it.
+struct padded {
+  std::uint8_t a;
+  std::uint32_t b;
+  std::uint8_t c;
+  std::uint64_t d;
 };
 
 using hmap = data::hash_map<std::uint64_t, inner>;
@@ -327,6 +269,55 @@ workload make_file_workload(std::string name, std::function<void(T&)> init) {
                   false};
 }
 
+// Includes the destructor, which waits until the file is on the disk.
+template <typename T, cista::mode Mode>
+workload make_mmap_workload(std::string name, std::function<void(T&)> init) {
+  constexpr auto const path = "cista-bench-runtime-mmap.bin";
+  auto value = std::make_shared<T>();
+  return workload{std::move(name),
+                  builder(value, init),
+                  [value]() {
+                    auto m = cista::buf<cista::mmap>{cista::mmap{path}};
+                    cista::serialize<Mode>(m, *value);
+                  },
+                  []() {
+                    auto const b = cista::file{path, "r"}.content();
+                    std::remove(path);
+                    return bytes(b.begin(), b.end());
+                  },
+                  {},
+                  false};
+}
+
+template <typename Mode, typename = void>
+struct has_zero_padding : std::false_type {};
+template <typename Mode>
+struct has_zero_padding<Mode, std::void_t<decltype(Mode::ZERO_PADDING)>>
+    : std::true_type {};
+
+// Older versions of Cista do not have this mode: nothing to compare with.
+template <typename Mode>
+void add_zero_padding_workload(std::vector<workload>& w,
+                               std::size_t const scale) {
+  if constexpr (has_zero_padding<Mode>::value) {
+    w.push_back(make_workload<data::vector<padded>, Mode::ZERO_PADDING>(
+        "padded-zero-padding",
+        [scale](data::vector<padded>& v) {
+          v.resize(static_cast<std::uint32_t>(1'000'000U * scale / 10U));
+          auto i = std::uint32_t{0U};
+          for (auto& p : v) {
+            std::memset(static_cast<void*>(&p), 0xFF, sizeof(p));
+            p.a = 1U;
+            p.b = i;
+            p.c = 2U;
+            p.d = i * 7ULL;
+            ++i;
+          }
+        },
+        false));
+  }
+}
+
 // The same order on every machine.
 template <typename T>
 void shuffle(T& v) {
@@ -390,6 +381,9 @@ std::vector<workload> workloads(std::size_t const scale) {
   w.push_back(make_file_workload<data::vector<rec>, mode::NONE>(
       "recs-file",
       [=](data::vector<rec>& v) { add_recs(v, 30'000U * scale / 10U); }));
+  w.push_back(make_mmap_workload<data::vector<rec>, mode::NONE>(
+      "recs-mmap",
+      [=](data::vector<rec>& v) { add_recs(v, 30'000U * scale / 10U); }));
   w.push_back(make_workload<cista::raw::vector<raw_rec>, mode::NONE>(
       "recs-raw",
       [=](cista::raw::vector<raw_rec>& v) {
@@ -441,6 +435,35 @@ std::vector<workload> workloads(std::size_t const scale) {
       },
       false));
 
+  // The characters are at random places in memory, but the vectors of strings
+  // are in order.
+  auto const nested = [scale](data::vector<names>& v) {
+    auto const n = 60'000U * scale / 10U;
+    auto s = std::vector<data::string>{};
+    for (auto i = 0U; i != 4U * n; ++i) {
+      s.emplace_back("a string that does not fit SSO");
+    }
+    shuffle(s);
+    for (auto i = 0U; i != n; ++i) {
+      auto& x = v.emplace_back();
+      x.id = i;
+      x.v.reserve(4U);
+      for (auto j = 0U; j != 4U; ++j) {
+        x.v.emplace_back(std::move(s[4U * i + j]));
+      }
+    }
+  };
+  w.push_back(make_workload<data::vector<names>, mode::NONE>("nested-strings",
+                                                             nested, false));
+  // The vectors are at random places, too.
+  w.push_back(make_workload<data::vector<names>, mode::NONE>(
+      "nested-strings-shuffled",
+      [=](data::vector<names>& v) {
+        nested(v);
+        shuffle(v);
+      },
+      false));
+
   auto const deep = [scale](deep1& d) {
     auto const n = 20'000U * scale / 10U;
     for (auto i = 0U; i != n; ++i) {
@@ -469,6 +492,63 @@ std::vector<workload> workloads(std::size_t const scale) {
     }
   };
   w.push_back(make_workload<graph, mode::NONE>("raw-pointers", gr, false));
+
+  // Layers, with edges to random nodes of the layer before: no path has more
+  // than 16 nodes, because older versions of Cista follow pointers recursively.
+  auto const layers = [scale](graph& g) {
+    auto const size = 6'250U * scale / 10U;
+    for (auto i = 0U; i != 16U * size; ++i) {
+      auto& nd = g.nodes.emplace_back(data::make_unique<node>());
+      nd->id = i;
+    }
+    for (auto i = 0U; i != 16U * size; ++i) {
+      auto const first = i < size ? 0U : (i / size - 1U) * size;
+      auto const target = [&](std::size_t const x) {
+        return i < size ? i : first + x % size;
+      };
+      g.nodes[i]->out.push_back(g.nodes[target(i * 7U + 1U)].get());
+      g.nodes[i]->out.push_back(g.nodes[target(i * 13U + 5U)].get());
+    }
+  };
+  w.push_back(make_workload<graph, mode::DEEP_CHECK>("raw-pointers-deep-check",
+                                                     layers, false));
+
+  auto const large = [scale](large_content& l) {
+    l.content.resize(static_cast<std::uint32_t>(4'000'000U * scale / 10U));
+    auto i = std::uint64_t{0U};
+    for (auto& x : l.content) {
+      x = ++i;
+    }
+    l.target = data::make_unique<inner>();
+    l.link = l.target.get();
+  };
+  w.push_back(make_workload<large_content, mode::DEEP_CHECK>(
+      "one-pointer-deep-check", large, false));
+
+  auto const lnk = [scale](links& l) {
+    auto const n = 30'000U * scale / 10U;
+    for (auto i = 0U; i != n; ++i) {
+      l.targets.emplace_back().resize(10U);
+    }
+    for (auto i = 0U; i != 10U * n; ++i) {
+      auto const k = (i * 7919ULL) % (10U * n);
+      l.v.push_back(link{i, &l.targets[k / 10U][k % 10U]});
+    }
+  };
+  w.push_back(make_workload<links, mode::NONE>("indexed-vectors", lnk, false));
+
+  auto const groups = [scale](data::vector<group>& v) {
+    v.resize(static_cast<std::uint32_t>(30'000U * scale / 10U));
+    for (auto i = std::uint64_t{0U}; i != v.size(); ++i) {
+      v[i].targets.resize(10U);
+      for (auto k = std::uint64_t{0U}; k != 10U; ++k) {
+        auto const from = k % 2U == 0U ? i : (i * 7919U + k) % (i + 1U);
+        v[i].links.push_back(&v[from].targets[k]);
+      }
+    }
+  };
+  w.push_back(make_workload<data::vector<group>, mode::NONE>(
+      "indexed-vectors-in-turns", groups, false));
 
   auto const hm = [scale](hmap& h) {
     auto const n = 200'000U * scale / 10U;
@@ -507,6 +587,18 @@ std::vector<workload> workloads(std::size_t const scale) {
   w.push_back(
       make_workload<data::vector<std::uint32_t>, mode::SERIALIZE_BIG_ENDIAN>(
           "ints-big-endian", ints, false));
+
+  auto const bools = [scale](data::vector<bool>& v) {
+    v.resize(static_cast<std::uint32_t>(4'000'000U * scale / 10U));
+    auto i = std::uint32_t{0U};
+    for (auto& x : v) {
+      x = i++ % 3U == 0U;
+    }
+  };
+  w.push_back(
+      make_workload<data::vector<bool>, mode::NONE>("bools", bools, false));
+
+  add_zero_padding_workload<mode>(w, scale);
 
   auto const wide = [scale](data::vector<data::u16string>& v) {
     for (auto i = 0U; i != 100'000U * scale / 10U; ++i) {
