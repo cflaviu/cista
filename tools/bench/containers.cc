@@ -557,6 +557,50 @@ void add_rtree(std::vector<benchmark>& b) {
                {},
                [=]() { *sum = search(*full, n_search); },
                [=]() { return *sum; }});
+  // One or a few results: most of the work is finding the nodes.
+  b.push_back({"rtree",
+               "search-point",
+               n_search,
+               {},
+               [=]() {
+                 auto n_found = std::uint64_t{0U};
+                 for (auto i = 0U; i != n_search; ++i) {
+                   auto const& p = (*points)[i];
+                   full->search(p, p, [&](auto&&, auto&&, std::uint64_t) {
+                     ++n_found;
+                     return true;
+                   });
+                 }
+                 *sum = n_found;
+               },
+               [=]() { return *sum; }});
+  // The function stops the search: once in a small part of the tree, and once
+  // where the first entry of every node is a hit.
+  auto const search_first = [=](float const distance) {
+    auto x = std::uint64_t{0U};
+    for (auto i = 0U; i != n_search; ++i) {
+      auto const& p = (*points)[i];
+      full->search({p[0] - distance, p[1] - distance},
+                   {p[0] + distance, p[1] + distance},
+                   [&](auto&&, auto&&, std::uint64_t const el) {
+                     x += el + 1U;
+                     return false;
+                   });
+    }
+    return x;
+  };
+  b.push_back({"rtree",
+               "search-first",
+               n_search,
+               {},
+               [=]() { *sum = search_first(500.F); },
+               [=]() { return *sum; }});
+  b.push_back({"rtree",
+               "search-first-of-all",
+               n_search,
+               {},
+               [=]() { *sum = search_first(200'000.F); },
+               [=]() { return *sum; }});
   b.push_back({"rtree", "delete", n_delete, [=]() { *out = tree{*full}; },
                [=]() {
                  for (auto i = 0U; i != n_delete; ++i) {
