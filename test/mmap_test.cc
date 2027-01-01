@@ -426,7 +426,14 @@ namespace append_to_mapping {
 
 namespace data = cista::offset;
 
-struct alignas(64) large_alignment {
+// On Windows, a file cannot have a gap of 16 bytes or more.
+#ifdef _WIN32
+constexpr auto const kLargeAlignment = std::size_t{16U};
+#else
+constexpr auto const kLargeAlignment = std::size_t{64U};
+#endif
+
+struct alignas(kLargeAlignment) large_alignment {
   std::uint64_t a_, b_, c_, d_, e_, f_, g_, h_;
 };
 
