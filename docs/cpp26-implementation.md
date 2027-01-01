@@ -853,9 +853,11 @@ yours, which could look at objects that have not been converted yet.
 
 **Converting whole structs** (`engine/byte_order.h`). With `SERIALIZE_BIG_ENDIAN`, a struct
 of numbers has the same bytes in another order, and this order is known at compile time.
-So one instruction converts 32 bytes, whatever members they belong to. This needs an
-x86-64 processor with AVX2. The program checks that at run time, so the build needs no
-flags.
+So one instruction converts 32 bytes, whatever members they belong to. The same
+instruction can write zeros, so it also clears the padding for `ZERO_PADDING`, alone or
+together with the other byte order. Then saving a vector of padded structs takes as long as
+copying it. This needs an x86-64 processor with AVX2. The program checks that at run time,
+so the build needs no flags.
 
 **Switches.** `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`,
 `CISTA_NO_BLOCK_ORDER` and `CISTA_NO_BYTE_PERMUTATION` turn off one technique each, in the
@@ -1117,7 +1119,7 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `ctrl_bytes_test.cc` | Reading eight control bytes at a time gives the same result as reading one, for every value at every position |
 | `prediction_test.cc` | Whatever is loaded with the prediction passes the usual checks, too: with every byte of several buffers changed. Valid buffers in another order are still loaded |
 | `block_order_test.cc` | `serialize()` and `deserialize()` have the same order. Buffers in another order get the second pass, and can still be loaded |
-| `byte_order_test.cc` | Converting 32 bytes at a time gives the same bytes as converting every number |
+| `byte_order_test.cc` | Converting 32 bytes at a time gives the same bytes as converting every number and clearing every gap |
 | `large_array_test.cc` | Large arrays do not exceed compiler limits |
 | `cista-compile-fail-test` | 55 files that must fail with their expected message, among them every way to read a bit-field without reflection, and loading types that Cista cannot read |
 | `cista-test-mixed-backends` | Two backends linked into one program |
@@ -1261,7 +1263,7 @@ Paths are relative to `include/cista/`.
 | `engine/memory_target.h` | Saving directly to memory |
 | `engine/prefetch.h` | Loading scattered blocks ahead |
 | `engine/predict.h` | Predicting where the blocks are |
-| `engine/byte_order.h` | Converting whole structs to another byte order |
+| `engine/byte_order.h` | Converting whole structs to another byte order, and clearing their padding |
 | `engine/pointer_table.h` | Resolving non-owning pointers at the end |
 | `engine/visited_objects.h` | Which objects `DEEP_CHECK` has already visited |
 | `engine/ctrl_bytes.h` | The control bytes of hash tables, eight at a time |

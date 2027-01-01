@@ -1,7 +1,7 @@
 // With reflection on x86-64, the elements of a vector get their other byte
-// order in blocks of 32 bytes, if they consist of nothing but numbers. For a
-// target that Cista does not know, they are converted one by one. The bytes
-// have to be the same.
+// order in blocks of 32 bytes, if they consist of nothing but numbers. Their
+// padding is cleared in the same way. For a target that Cista does not know,
+// they are converted one by one. The bytes have to be the same.
 
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +68,25 @@ struct with_bool {
 struct large {  // no permutation
   std::uint64_t a_[300];
 };
+
+struct base {
+  std::uint32_t a_{0U};
+  std::uint8_t b_{0U};
+};
+
+// c_ and d_ are in the padding of the base class, one byte is left.
+struct[[= cista::attr::reflect]] with_base : base {
+  std::uint8_t c_{0U}, d_{0U};
+  std::uint64_t e_{0U};
+};
+static_assert(std::meta::offset_of(^^with_base::c_).bytes == 5);
+
+struct padded_arrays {
+  base a_[3];
+  std::array<base, 2> b_;
+  long double c_;
+  std::uint16_t d_;
+};
 #endif
 
 struct three_ints {  // 12 bytes: 96 bytes are the first whole blocks
@@ -118,11 +137,11 @@ using load_t = cista::deserialization_context<mode::SERIALIZE_BIG_ENDIAN>;
 #if CISTA_HAS_REFLECTION && defined(__x86_64__) && \
     !defined(CISTA_NO_BYTE_PERMUTATION)
 template <typename T>
-constexpr bool both_reorder_v = cista::detail::ser_only_reorders<save_t, T>() &&
+constexpr bool both_reorder_v = cista::detail::ser_only_converts<save_t, T>() &&
                                 cista::detail::des_only_reorders<load_t, T>();
 template <typename T>
 constexpr bool none_reorders_v =
-    !cista::detail::ser_only_reorders<save_t, T>() &&
+    !cista::detail::ser_only_converts<save_t, T>() &&
     !cista::detail::des_only_reorders<load_t, T>();
 
 static_assert(both_reorder_v<std::uint16_t> && both_reorder_v<std::int32_t> &&
@@ -143,12 +162,27 @@ static_assert(none_reorders_v<large> &&
               none_reorders_v<cista::offset::ptr<int>> &&
               none_reorders_v<cista::optional<std::uint32_t>> &&
               none_reorders_v<cista::pair<std::uint32_t, std::uint32_t>>);
-static_assert(cista::detail::ser_only_reorders<save_t, with_bool>());
+static_assert(cista::detail::ser_only_converts<save_t, with_bool>());
 static_assert(!cista::detail::des_only_reorders<load_t, with_bool>());
-static_assert(!cista::detail::ser_only_reorders<save_t, own_function>());
+static_assert(!cista::detail::ser_only_converts<save_t, own_function>());
+
+// Clearing the padding, alone and together with the other byte order. Nothing
+// has to be done for a struct without padding.
+template <mode Mode, typename T>
+constexpr bool converts_v = cista::detail::ser_only_converts<
+    cista::serialization_context<cista::buf<cista::byte_buf>, Mode>, T>();
+static_assert(
+    converts_v<mode::ZERO_PADDING, with_padding> &&
+    converts_v<mode::ZERO_PADDING, with_base> &&
+    converts_v<mode::ZERO_PADDING, padded_arrays> &&
+    converts_v<mode::ZERO_PADDING | mode::SERIALIZE_BIG_ENDIAN, with_padding> &&
+    converts_v<mode::ZERO_PADDING | mode::SERIALIZE_BIG_ENDIAN, mixed>);
+static_assert(!converts_v<mode::ZERO_PADDING, cista::optional<std::uint32_t>> &&
+              !converts_v<mode::ZERO_PADDING, cista::offset::string> &&
+              !converts_v<mode::ZERO_PADDING, large>);
 
 // The other byte order is not needed, or it has already been converted.
-static_assert(!cista::detail::ser_only_reorders<
+static_assert(!cista::detail::ser_only_converts<
               cista::serialization_context<cista::buf<>, mode::NONE>, mixed>());
 static_assert(!cista::detail::des_only_reorders<
               cista::deserialization_context<mode::NONE>, mixed>());
@@ -198,9 +232,11 @@ void check_vector() {
 
     auto const& y = *cista::deserialize<Vector, Mode>(in_blocks.buf_);
     REQUIRE(y.size() == n);
-    CHECK((n == 0U || std::memcmp(static_cast<void const*>(y.begin()),
-                                  static_cast<void const*>(x.begin()),
-                                  n * sizeof(T)) == 0));
+    if constexpr (!cista::is_mode_enabled(Mode, mode::ZERO_PADDING)) {
+      CHECK((n == 0U || std::memcmp(static_cast<void const*>(y.begin()),
+                                    static_cast<void const*>(x.begin()),
+                                    n * sizeof(T)) == 0));
+    }
   }
 }
 
@@ -212,6 +248,8 @@ void check_elements() {
   check_vector<cista::raw::vector<T>, kMode>();
 #endif
   check_vector<cista::offset::vector<T>, kMode | mode::UNCHECKED>();
+  check_vector<cista::offset::vector<T>, mode::ZERO_PADDING>();
+  check_vector<cista::offset::vector<T>, kMode | mode::ZERO_PADDING>();
 }
 
 }  // namespace byte_order_test
@@ -244,6 +282,9 @@ TEST_CASE("byte order: structs with arrays") {
   check_elements<arrays>();
   check_elements<with_bool>();
   check_elements<large>();
+  check_elements<base>();
+  check_elements<with_base>();
+  check_elements<padded_arrays>();
 }
 
 TEST_CASE("byte order: a value that is not valid") {
