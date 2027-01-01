@@ -15,6 +15,7 @@
 #include "cista/endian/conversion.h"
 #include "cista/engine/byte_range.h"
 #include "cista/engine/overload_tags.h"
+#include "cista/engine/rect_filter.h"
 #include "cista/io.h"
 #include "cista/mode.h"
 #include "cista/offset_t.h"
@@ -58,6 +59,10 @@ struct basic_rtree {
   static constexpr auto const kSplitMinItems =
       ((MaxItems * kSplitMinItemsPercentage) / 100) + 1;
 
+  // See detail::rect_filter.
+  static constexpr auto const kUseSse =
+      CISTA_HAS_SSE != 0 && std::is_same_v<NumType, float> && Dims == 2U;
+
   enum class kind : std::uint8_t { kLeaf, kBranch, kEndFreeList };
 
   struct node;
@@ -87,6 +92,12 @@ struct basic_rtree {
     }
 
     bool contains(rect const& other_rect) const noexcept {
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        return detail::rect_filter::contains(other_rect.numbers())
+            .passes(numbers());
+      }
+#endif
       auto bits = 0U;
       for (auto i = 0U; i != Dims; i++) {
         bits |= (other_rect.min_[i] < min_[i]);
@@ -96,6 +107,12 @@ struct basic_rtree {
     }
 
     bool intersects(rect const& other_rect) const noexcept {
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        return detail::rect_filter::intersects(other_rect.numbers())
+            .passes(numbers());
+      }
+#endif
       auto bits = 0;
       for (auto i = 0U; i != Dims; i++) {
         bits |= other_rect.min_[i] > max_[i];
@@ -115,6 +132,12 @@ struct basic_rtree {
     }
 
     void expand(rect const& new_rect) noexcept {
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        detail::expand_rect(reinterpret_cast<float*>(this), new_rect.numbers());
+        return;
+      }
+#endif
       for (auto i = 0U; i < Dims; i++) {
         min_[i] = std::min(min_[i], new_rect.min_[i]);
         max_[i] = std::max(max_[i], new_rect.max_[i]);
@@ -149,6 +172,12 @@ struct basic_rtree {
         }
       }
       return true;
+    }
+
+    // The minimum, then the maximum.
+    NumType const* numbers() const noexcept {
+      static_assert(sizeof(rect) == 2U * Dims * sizeof(NumType));
+      return reinterpret_cast<NumType const*>(this);
     }
 
     coord_t min_{0}, max_{0};
