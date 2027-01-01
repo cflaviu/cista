@@ -12,7 +12,8 @@
 #   - pointers are resolved with one table, which does not grow;
 #   - a file gets blocks, not one write for every offset;
 #   - DEEP_CHECK remembers the objects of a large graph in bits, not in a tree;
-#   - the padding of structs is cleared 32 bytes at a time, not gap by gap.
+#   - the padding of structs is cleared 32 bytes at a time, not gap by gap;
+#   - bools are checked 32 at a time.
 # workload operation max_instructions
 pods load 5000
 msg-version save 2500
@@ -30,3 +31,4 @@ raw-pointers save 42000000
 recs-file save 20000000
 raw-pointers-deep-check load 105000000
 padded-zero-padding save 5000000
+bools load 2000000
