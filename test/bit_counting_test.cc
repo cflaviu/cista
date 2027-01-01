@@ -56,3 +56,24 @@ TEST_CASE("count 32bit any") {
   CHECK(cista::trailing_zeros(t) == 30);
   CHECK(cista::leading_zeros(t) == 0);
 }
+
+TEST_CASE("popcount") {
+  auto const count = [](std::uint64_t const x) {
+    auto n = std::size_t{0U};
+    for (auto i = 0U; i != 64U; ++i) {
+      n += (x >> i) & 1U;
+    }
+    return n;
+  };
+  auto x = std::uint64_t{42U};
+  for (auto i = 0U; i != 64U; ++i) {
+    auto const bit = std::uint64_t{1U} << i;
+    CHECK(cista::popcount(bit) == 1U);
+    CHECK(cista::popcount(bit - 1U) == i);
+    CHECK(cista::popcount(~bit) == 63U);
+    x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+    CHECK(cista::popcount(x) == count(x));
+  }
+  CHECK(cista::popcount(0U) == 0U);
+  CHECK(cista::popcount(~std::uint64_t{0U}) == 64U);
+}

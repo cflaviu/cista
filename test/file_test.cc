@@ -238,6 +238,39 @@ TEST_CASE("a large object is written behind the content of a file") {
   CHECK(std::remove(FILENAME) == 0);
 }
 
+// Small values, one after the other and at every position that an alignment of
+// 8 can meet.
+TEST_CASE("small objects are written behind the content of a file") {
+  constexpr auto const FILENAME = "file_append_small.bin";
+
+  auto names = offset::vector<offset::string>{};
+  names.emplace_back("short");
+  names.emplace_back("a name that is not stored in the string itself");
+  auto const number = std::uint64_t{42U};
+  for (auto size = 0U; size != 18U; ++size) {
+    CAPTURE(size);
+    auto const before = std::vector<std::uint8_t>(size, 0xAAU);
+    auto expected = buf<byte_buf>{};
+    auto const save = [&](auto& target) {
+      if (!before.empty()) {
+        target.write(before.data(), before.size(), 1U);
+      }
+      serialize(target, names);
+      serialize(target, number);
+      serialize<mode::WITH_INTEGRITY>(target, names);
+    };
+    save(expected);
+    {
+      auto f = file{FILENAME, "w+"};
+      save(f);
+      CHECK(is_equal(f.content(), expected.buf_));
+    }
+    CHECK(is_equal(file{FILENAME, "r"}.content(), expected.buf_));
+  }
+
+  CHECK(std::remove(FILENAME) == 0);
+}
+
 // Random writes, compared with the same writes to memory: with and without an
 // alignment, up to several blocks at once, with values that are in two blocks.
 TEST_CASE("cached writes to a file") {

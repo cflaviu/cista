@@ -15,7 +15,10 @@
 #include "cista.h"
 #else
 #include "cista/containers/mmap_vec.h"
+#include "cista/containers/string.h"
+#include "cista/containers/vector.h"
 #include "cista/mmap.h"
+#include "cista/serialization.h"
 #include "cista/targets/file.h"
 #endif
 
@@ -350,4 +353,45 @@ TEST_CASE("mmap_vec move assignment closes the old file") {
   CHECK(std::filesystem::file_size(B) == sizeof(std::uint32_t));
   CHECK(std::remove(A) == 0);
   CHECK(std::remove(B) == 0);
+}
+
+// When the mapping is destroyed, the file has its final size and content.
+// Nobody has to call sync() to read it. The sizes are below, at and above those
+// at which the mapping grows.
+TEST_CASE("mmap: the file is complete when the mapping is destroyed") {
+  namespace data = cista::offset;
+  constexpr auto const FILENAME = "mmap_complete_file.bin";
+
+  for (auto const n : {0U, 1U, 100U, 509U, 510U, 511U, 5'000U, 200'000U}) {
+    for (auto const calls_sync : {false, true}) {
+      CAPTURE(n);
+      CAPTURE(calls_sync);
+      struct serialize_me {
+        data::vector<std::uint64_t> numbers_;
+        data::vector<data::string> names_;
+      } x;
+      for (auto i = 0U; i != n; ++i) {
+        x.numbers_.push_back(i * 7ULL);
+      }
+      x.names_.resize(n % 1'000U, "a name that is not stored in the string");
+      auto const expected = cista::serialize(x);
+      {
+        auto m = cista::buf<cista::mmap>{cista::mmap{FILENAME}};
+        cista::serialize(m, x);
+        if (calls_sync) {
+          m.buf_.sync();
+        }
+      }
+      auto const content = cista::file{FILENAME, "r"}.content();
+      REQUIRE(content.size() == expected.size());
+      CHECK(std::memcmp(content.data(), expected.data(), expected.size()) == 0);
+
+      auto const m = cista::mmap{FILENAME, cista::mmap::protection::READ};
+      auto const* const loaded = cista::deserialize<serialize_me>(m.view());
+      CHECK(loaded->numbers_ == x.numbers_);
+      CHECK(loaded->names_ == x.names_);
+    }
+  }
+
+  CHECK(std::remove(FILENAME) == 0);
 }
