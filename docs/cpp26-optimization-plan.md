@@ -1,6 +1,6 @@
 # Where Wirebuf can still get faster: findings and plan
 
-**Status:** reviewed for regressions, phases 0 to 3 are done ·
+**Status:** reviewed for regressions, phases 0 to 4 are done ·
 **Measured:** 2027-01-01 at commit `b02ef25`,
 GCC 16.2, `-O2`, C++26 with reflection, AMD Ryzen 7 7840HS · **Builds on:**
 [performance report](cpp26-performance-report.md),
@@ -535,7 +535,7 @@ limit.
 step 2 changes something there. The two fixes after phase 3 were tested on Linux, with replacements
 for the Windows functions and for the allocator of MSVC. The CI has not confirmed them yet.
 
-### Phase 4: Hash tables
+### Phase 4: Hash tables (done)
 
 1. `reserve()`
 2. Copying by slot, only under the conditions of section 3.3, see decision 1
@@ -543,8 +543,72 @@ for the Windows functions and for the allocator of MSVC. The CI has not confirme
 4. Huge pages for container blocks from 4 MB on, like the buffers
 
 **Done when** `hash-map copy` takes at most 10% of today's time, and no other hash map benchmark
-has become slower. In the prototype, finding a key took 7% more instructions; the reason is not
-known yet.
+has become slower. In the prototype, finding a key took 7% more instructions. This did not happen
+again: `find-hit` and `find-miss` execute exactly as many as before.
+
+**Result.** "Before" is commit `077baa3`, the end of phase 3. Medians at `-O2` in C++17:
+
+| Operation | Before | After | Step |
+|---|---:|---:|---|
+| `hash-map copy` | 7.7 ms | 0.13 ms | 2 |
+| `hash-map copy-with-deleted` | 10.7 ms | 1.1 ms | 2 |
+| `hash-map-strings copy` | 13 ms | 4.6 ms | 2 |
+| `hash-map insert` | 4.2 ms | 3.5 ms | 2 |
+| `hash-map insert-new-memory` | 8.6 ms | 6.3 ms | 2, 4 |
+| `hash-map insert-erase-large` | 33 ms | 28 ms | 3 |
+| `hash-map refill-large` | 47 ms | 38 ms | 3 |
+| `vector push-back-new-memory` | 12.8 ms | 5.5 ms | 4 |
+| a vector that grows to 20,000,000 numbers | 203 ms | 43 ms | 4 |
+| a hash map that grows to 4,000,000 entries | 199 ms | 144 ms | 4 |
+
+The commit messages have longer times for the same operations, because the computer was busy then.
+
+**Saved bytes:** after many inserts and deletes, a large table has 262,143 instead of 524,287
+slots, and all of them are saved. Copies are never larger than before.
+
+**Rule 2:** these operations report `SLOWER`. None of them takes longer.
+
+| Operation | Instructions | Why |
+|---|---:|---|
+| `hash-map insert-erase-large` | +4 to 12% | entries are hashed again, but the table is half as large |
+| `hash-map refill-large`, `-O3` | +6% | the same |
+| `string-short sort`, `-O2` | +5% | GCC translates `std::sort` in another way, no code of the library |
+
+In one of the four builds (C++17, `-O2`), `deep-nesting save` took 10% and `recs-raw load` 5%
+longer, with the same number of instructions. The machine code of `deep-nesting save` is the same,
+only its address changed. With `-falign-functions=64`, both differences are gone.
+
+**Different from the plan:**
+
+- **Step 2 has two more conditions.** A table that has been loaded is not copied by slot, because
+  pointers are hashed by their address, which is another one after loading. Only the copy finds
+  such keys. And a table that comes from a buffer can have the same key twice; its copy does not.
+- **Step 3 is only for tables of 4 MB or more with at most 5 of 8 slots in use.** Smaller tables fit
+  into the cache of the CPU. There, inserting and deleting took 20 to 50% longer with the smaller
+  table. With the limit of Abseil, 25 of 32 slots, large tables were slower as well. `reserve()`
+  cleans up tables of any size. So the example of section 3.3 still has 4,095 slots for 1,000
+  entries. A copy of it is small.
+- **One more step: code for rare cases is out of the way when saving and loading.** See below.
+
+**Found on the way, and fixed:**
+
+- If copying an entry threw an exception, the entries copied before and their memory were lost.
+- If an allocation failed, the table had already lost its entries, and its destructor read memory
+  that it does not own.
+
+**What made something slower:** saving uses a hash table for pointers that do not wait. The new code
+of the hash table changed what GCC inlines at `-O3`. Operations that do not need the table executed
+up to 26% more instructions (`msg-new-buffer save`), and `strings load` 11% more. The benchmark of
+the containers does not show this. So after each change in a container, compare `runtime.cc` as
+well, at `-O2` and `-O3`. Now this code is out of line, and `runtime.cc` reports no `SLOWER` in any
+of the four builds.
+
+**Tests:** `hash_table_copy_test.cc` has cases for `reserve()`, for copies with deleted slots, after
+loading, with exceptions and failed allocations, and for tables that change for a long time. Of 38
+deliberate mistakes, the tests notice 37. The last one only costs time. About 280,000 manipulated
+tables were loaded and changed without a crash or a lost key.
+
+**Not tested:** MSVC, Windows and 32 bits, which are only in the CI.
 
 ### Phase 5: `rtree`
 
@@ -569,7 +633,7 @@ Decided on 2027-01-01, as recommended:
 1. **A copied hash map may be saved with other bytes than today.** Copied by slot, it is saved
    like the original. If the original has deleted slots, or a larger capacity than a new table
    with these entries, the entries are inserted again. So a copy is never saved with more bytes
-   than today.
+   than today. Done in phase 4.
 2. **The destructor of `mmap` no longer waits for the disk.** `sync()` stays for callers who
    need it. This weakens a guarantee: after a power failure, the file can be incomplete. It
    has to be in the release notes. Done in phase 3; section 8.1 of the
