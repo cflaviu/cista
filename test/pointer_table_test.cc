@@ -111,9 +111,11 @@ void check_same_bytes(T const& x) {
   CHECK(at_the_end.buf_ == at_once.buf_);
   CHECK(cista::serialize<kMode>(x) == at_once.buf_);
   CHECK(is_equal(saved_to_file<kMode>(x, "w+"), at_once.buf_));
+#ifndef _WIN32  // where every file can be read
   if constexpr (!cista::is_mode_enabled(Mode, mode::WITH_INTEGRITY)) {
     CHECK(is_equal(saved_to_file<kMode>(x, "w"), at_once.buf_));
   }
+#endif
 }
 
 // Pointers to all kinds of items, in every order.
@@ -400,7 +402,9 @@ TEST_CASE("pointers: in a large file") {
   auto const x = make_nodes<in_offset>(250'000U);
   auto const buf = cista::serialize(x);
   CHECK(is_equal(saved_to_file<mode::NONE>(x, "w+"), buf));
+#ifndef _WIN32
   CHECK(is_equal(saved_to_file<mode::NONE>(x, "w"), buf));
+#endif
 }
 
 // They need memory. So only the first 2^20 wait in a file.
