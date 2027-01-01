@@ -474,7 +474,7 @@ classes do not inherit the hook.
 **Files and memory:**
 
 - **Saving to a `cista::file`** keeps up to 4 MB of the output in memory until
-  `serialize()` returns (section 10.5). So `serialize()` may only notice at its end that
+  `serialize()` returns, and writes large arrays after their elements (section 10.5). So `serialize()` may only notice at its end that
   the disk is full. It throws the same exceptions as before.
 - **Memory blocks of 4 MB or more** ask Linux for pages of 2 MB (section 10.5). They can
   take up to 2 MB more memory than they need. `CISTA_NO_HUGE_PAGES` turns this off.
@@ -916,11 +916,24 @@ reach the buffer. With integers as entries, and without `SERIALIZE_BIG_ENDIAN` o
 are cleared. In the other cases, it writes all nodes as they are, and each node then
 writes what differs, with cleared entries in blocks.
 
-**Files.** `serialize()` writes an object first and sets the offsets in it later. In a
-`FILE`, each step back costs several system calls. So `serialize()` works on blocks of
-64 kB in memory: the 64 that were used last, 4 MB at most, however large the file is.
-Large arrays go directly to the file. This needs a regular file that is not open in append
-mode, and there is no such cache on Windows.
+**Files** (`targets/file.h`). `serialize()` writes an object first and sets the offsets in it
+later. In a `FILE`, each step back costs several system calls. So `serialize()` works on
+blocks of 256 kB in memory, the ones that were used last. At first, there are 4 of them
+(1 MB). If a block has to be read from the file again, 4 are not enough, and their number
+doubles, up to 16 (4 MB), however large the file is. This needs a regular file that is not
+open in append mode, and there is no such cache on Windows.
+
+- Arrays of 128 kB or more that are complete, such as numbers, go directly to the file.
+- If the elements of such an array have offsets that are set later, the array is not written
+  at first. When the first offset in a block is set, this block is copied from the object.
+  Otherwise, it would have to be written, read and written again. What is left of the array
+  is written after its last element. So the object must not change while it is saved, not
+  even by a function of yours.
+- Both `memcpy()` and the system need 3 to 8 times as long if the target is 1 to 31 bytes
+  ahead of the source modulo 4096. In a file this is common: the array of a vector starts at
+  byte 24, and in memory 16 bytes behind the start of a page. The data of a block start where
+  this cannot happen, and an array that is written directly goes through a buffer of 128 kB in
+  this case.
 
 **Large blocks.** They are copied in parts of 1 MB. For more than some MB, `memcpy()` of
 glibc bypasses the caches. This can take three times as long if the target is less than
@@ -1122,7 +1135,7 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `loadable_types_test.cc` | One function for a type is enough to load it, also a `serialize` for one target or mode only. The value of a `strong` is converted, checked and freed, unless you have a function for the `strong` type. What to do for a target that Cista does not know |
 | `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros |
 | `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know. They do not depend on where the blocks are in memory |
-| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Errors of a full disk are reported |
+| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Random writes to the cache give the same bytes as in memory. Errors of a full disk are reported, wherever they happen. After an exception, a file does not use the object any more |
 | `mmap_test.cc` | The file has its final size and content when the mapping is destroyed |
 | `deep_check_test.cc` | `DEEP_CHECK` checks targets that are next to each other, in the last byte, or at the same address with several types, also if there are many. With `UNCHECKED`, a target can be outside of the buffer |
 | `visited_objects_test.cc` | The set and the bits of `DEEP_CHECK` together remember the same objects as a plain `std::set`, also for addresses outside of the buffer and without alignment |
