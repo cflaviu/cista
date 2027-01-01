@@ -1,6 +1,6 @@
 # Where Wirebuf can still get faster: findings and plan
 
-**Status:** reviewed for regressions, phases 0, 1 and 2 are done ·
+**Status:** reviewed for regressions, phases 0 to 3 are done ·
 **Measured:** 2027-01-01 at commit `b02ef25`,
 GCC 16.2, `-O2`, C++26 with reflection, AMD Ryzen 7 7840HS · **Builds on:**
 [performance report](cpp26-performance-report.md),
@@ -329,7 +329,7 @@ have a limit in `exceptions.txt` until they are fixed.
 | Workload | Instructions, against `master` | Time | Step |
 |---|---:|---:|---|
 | `padded-zero-padding` | +30% (`-O2`), +70% in C++17 | half | phase 2, steps 2 and 3: done, limit removed |
-| `recs-mmap` | +11% (`-O3`) | same | phase 3, step 2: 3× faster, limit stays |
+| `recs-mmap` | +11% (`-O3`) | same | phase 3, steps 2 and 3: done, 8× faster, limit raised |
 | `indexed-vectors` | +6% (`-O3`, C++17) | same | phase 2, step 4: done, 4× faster, limit stays |
 | `indexed-vectors-in-turns` | +9% (`-O3`, C++17) | same | phase 2, step 4: done, 2.5× faster, limit stays |
 
@@ -443,7 +443,7 @@ code layout has changed, `strings save` at `-O3` still differs by 4% in both dir
 
 **Not tested:** MSVC and 32 bits, which are only in the CI.
 
-### Phase 3: Files
+### Phase 3: Files (done)
 
 1. `cista::file` through memory below a limit (3.7)
 2. No `msync()` in the destructor of `mmap`, see decision 2
@@ -453,6 +453,79 @@ code layout has changed, `strings save` at `-O3` still differs by 4% in both dir
 **Needs** phase 0. **Done when** `recs-mmap` takes under 5 ms, `recs-file` takes at most 60% of
 today's time, peak memory has a documented bound, a full disk is still reported, and content
 before the new data does not change the alignment.
+
+**Result.** "Before" is commit `63fe583`, the end of phase 2. The first two rows are from
+`runtime.cc`, which overwrites the same file each time. The others save the data of its workloads
+to a new file.
+
+| Saving, `-O2` | Before | After |
+|---|---:|---:|
+| `recs-file` | 3.5 ms | 1.5 ms |
+| `recs-mmap`, C++26 | 12 ms | 1.5 ms |
+| `recs-mmap`, C++17, new file | 12 ms | 4.0 ms |
+| `recs`, 48 MB, to a `cista::file` | 27 ms | 16 ms |
+| `recs`, 48 MB, to a `cista::mmap`, C++26 | 91 ms | 16 ms |
+| `strings` to a `cista::file` | 5.5 ms | 3.8 ms |
+| `strings` to a `cista::mmap`, C++26 | 51 ms | 3.9 ms |
+| `nested-strings` to a `cista::file`, C++17 | 17 ms | 11 ms |
+| `hash-map-strings` to a `cista::file` | 4.3 ms | 1.7 ms |
+| `raw-pointers` to a `cista::file` | 11 ms | 5.6 ms |
+| `raw-pointers`, 33 MB, to a `cista::file` | 99 ms | 36 ms |
+
+**Memory:** the cache of a file has at most 4 MB, as before. Pointers that wait until the end need
+at most 16 MB more. Saving strings to a file of 151 MB took 1.2 MB instead of 4.2 MB. For a graph
+with 250,000 nodes and 8 edges each, it was 38 instead of 34 MB, and 34 instead of 17 MB if all
+edges lead to earlier nodes.
+
+**Rule 2:** these operations report `SLOWER`. None of them takes longer.
+
+| Operation | Instructions | Why |
+|---|---:|---|
+| `recs-mmap save`, C++26 | +73 to 84% | it is written like a file now; what this saves is in the system, where nothing is counted |
+| `indexed-vectors-in-turns save`, C++17 | +1 to 2% | depends on the order of the vectors on the heap |
+
+**Different from the plan:**
+
+- **Step 1 is not a copy of the whole file in memory.** This was slower for data in one block: a
+  hash map with numbers took 1.5 instead of 1.1 ms. Counting the bytes first made files above the
+  limit 2 to 14% slower. Instead, the existing cache has larger blocks, and a large array is
+  copied block by block when its offsets are set, not written, read and written again. This works
+  in every build and for files of every size.
+- **Pointers to objects wait until the end,** as in a buffer. This was not in the plan. The cache
+  makes it possible. Only the first 2^20 pointers wait, because each needs 16 bytes.
+- **Step 3 does not write into the mapping, but into the file,** with the cache of step 1, and maps
+  it afterwards. This avoids the page faults of a new mapping, needs no size pass, and reports a
+  full disk, which would end the program with a signal otherwise. A mapping with unused space is
+  written to as before: many small objects can be saved into one mapping, and system calls for
+  each of them would be slower.
+- **Dropped:** growing with `mremap()`. It gained 1 to 7% in some cases and nothing in others.
+
+**Found on the way:**
+
+- **Fixed:** with `WITH_INTEGRITY`, a full disk ended the program instead of throwing an
+  exception, because `serialization_context::checksum()` was `noexcept`.
+- **Not fixed:** `cista::offset::vector` and `cista::raw::vector` get their memory from
+  `malloc()`. Elements with an alignment of more than 16 are not aligned in the object, only in
+  the buffer. Cista++ has the same problem.
+- **Not fixed:** on Windows, `cista::file` throws an exception if it has to fill a gap of 16 bytes
+  or more, which an alignment of 32 or more can need. Cista++ has the same problem.
+
+**What made measurements wrong:**
+
+- ext4 starts to write a file to the disk when it is closed, if it was overwritten. Remove the
+  file before each run, or compare only runs that do the same.
+- `memcpy()` and `pwrite()` take 3 to 8 times as long if the target is 1 to 31 bytes ahead of the
+  source modulo 4096. So the same program can be fast or slow, depending on what `malloc()` returns.
+- At `-O3`, a larger function in `file.h` made operations slower that have nothing to do with it,
+  because GCC limits how much it inlines. Paths that are rarely used are now out of line.
+
+**Tests:** new cases for large arrays at any position, for files that are larger than the cache,
+for a disk that is full at any point, and for mappings with other content, with and without unused
+space. Deliberate mistakes in each step showed that the tests notice all that change a result or a
+limit.
+
+**Not tested:** MSVC and 32 bits, which are only in the CI. On Windows, a file has no cache, so only
+step 2 changes something there.
 
 ### Phase 4: Hash tables
 
@@ -491,7 +564,8 @@ Decided on 2027-01-01, as recommended:
    than today.
 2. **The destructor of `mmap` no longer waits for the disk.** `sync()` stays for callers who
    need it. This weakens a guarantee: after a power failure, the file can be incomplete. It
-   has to be in the release notes.
+   has to be in the release notes. Done in phase 3; section 8.1 of the
+   [implementation document](cpp26-implementation.md) has the text.
 3. **Users include `<chrono>`, `<complex>` and `<ostream>` themselves** only from the next
    breaking release on.
 4. **No second format with 32-bit offsets for now.** See below for how a policy could do it.
