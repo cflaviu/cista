@@ -294,6 +294,32 @@ template <typename Ctx>
 struct saves_to_buf<Ctx, std::void_t<decltype(std::declval<Ctx&>().t_)>>
     : is_buf<decay_t<decltype(std::declval<Ctx&>().t_)>> {};
 
+// Writes an array before its elements, which are changed later. There is one
+// for each array, as long as its elements are visited.
+template <typename Ctx, typename = void>
+struct array_writer {
+  CISTA_FORCE_INLINE offset_t write(Ctx& c, void const* ptr,
+                                    std::size_t const size,
+                                    std::size_t const alignment) {
+    return c.write(ptr, size, alignment);
+  }
+  CISTA_FORCE_INLINE void finish(Ctx&) {}
+};
+
+// A file copies a large array in parts, when they are changed.
+template <typename Ctx>
+struct array_writer<Ctx,
+                    std::enable_if_t<std::is_same_v<
+                        decay_t<decltype(std::declval<Ctx&>().t_)>, file>>> {
+  offset_t write(Ctx& c, void const* ptr, std::size_t const size,
+                 std::size_t const alignment) {
+    return c.t_.write(ptr, size, alignment, array_);
+  }
+  void finish(Ctx& c) { c.t_.finish(array_); }
+
+  file_array array_;
+};
+
 // Not inlined: hardly any type needs it.
 template <typename Ctx>
 CISTA_NEVER_INLINE void write_zeros_at_unprotected(Ctx& c, offset_t pos,
@@ -1008,13 +1034,19 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
   constexpr auto const copies_elements_later =
       detail::saves_to_memory_v<Ctx> && !detail::ser_verbatim_v<Ctx, T> &&
       !writes_clean_copies;
+  constexpr auto const changes_elements =
+      !detail::is_verbatim_integer_vector<Type, Ctx::MODE>::value &&
+      !detail::ser_verbatim_v<Ctx, T> && !writes_clean_copies;
   auto start = NULLPTR_OFFSET;
+  [[maybe_unused]] auto array = detail::array_writer<Ctx>{};
   if (!origin->empty()) {
     auto const* const el = static_cast<T const*>(origin->el_);
     if constexpr (writes_clean_copies) {
       start = detail::write_clean_copies(c, el, origin->used_size_);
     } else if constexpr (copies_elements_later) {
       start = c.t_.allocate(size, std::alignment_of_v<T>);
+    } else if constexpr (changes_elements) {
+      start = array.write(c, el, size, std::alignment_of_v<T>);
     } else {
       start = c.write(el, size, std::alignment_of_v<T>);
     }
@@ -1068,10 +1100,7 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
       detail::copy_and_serialize_elements(c, static_cast<T const*>(origin->el_),
                                           origin->used_size_, start);
     }
-  } else if constexpr (!detail::is_verbatim_integer_vector<Type,
-                                                           Ctx::MODE>::value &&
-                       !detail::ser_verbatim_v<Ctx, T> &&
-                       !writes_clean_copies) {
+  } else if constexpr (changes_elements) {
     if constexpr (std::is_arithmetic_v<T> && detail::has_byte_order_v<T>) {
       if (origin->el_ != nullptr) {
         detail::write_converted(c, start, static_cast<T const*>(origin->el_),
@@ -1081,6 +1110,7 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
       detail::serialize_elements(c, static_cast<T const*>(origin->el_),
                                  origin->used_size_, start);
     }
+    array.finish(c);
   }
   return detail::overload_tag(origin);
 }
@@ -1264,15 +1294,21 @@ serialize(Ctx& c,
           offset_t const pos) {
   using Type = hash_storage<T, Ptr, GetKey, GetValue, Hash, Eq>;
 
-  auto const start =
-      origin->entries_ == nullptr
-          ? NULLPTR_OFFSET
-          : c.write(origin->entries_,
-                    static_cast<std::size_t>(
-                        origin->capacity_ * serialized_size<T>() +
-                        (origin->capacity_ + 1 + Type::WIDTH) *
-                            sizeof(typename Type::ctrl_t)),
-                    std::alignment_of_v<T>);
+  constexpr auto const changes_entries = !detail::ser_verbatim_v<Ctx, T> ||
+                                         detail::zero_padding_v<Ctx> ||
+                                         detail::holds_skipped_v<T>;
+  [[maybe_unused]] auto array = detail::array_writer<Ctx>{};
+  auto start = NULLPTR_OFFSET;
+  if (origin->entries_ != nullptr) {
+    auto const size = static_cast<std::size_t>(
+        origin->capacity_ * serialized_size<T>() +
+        (origin->capacity_ + 1 + Type::WIDTH) * sizeof(typename Type::ctrl_t));
+    if constexpr (changes_entries) {
+      start = array.write(c, origin->entries_, size, std::alignment_of_v<T>);
+    } else {
+      start = c.write(origin->entries_, size, std::alignment_of_v<T>);
+    }
+  }
   auto const ctrl_start =
       start == NULLPTR_OFFSET
           ? c.write(Type::empty_group(), 16U * sizeof(typename Type::ctrl_t),
@@ -1344,6 +1380,7 @@ serialize(Ctx& c,
                     start + static_cast<offset_t>(i * serialized_size<T>()));
         });
   }
+  array.finish(c);
   return detail::overload_tag(origin);
 }
 
