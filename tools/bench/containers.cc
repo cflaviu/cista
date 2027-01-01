@@ -24,6 +24,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "cista/containers/bitset.h"
@@ -84,6 +86,22 @@ struct entry {
 
 std::uint64_t key(std::uint64_t const i) { return i * 2654435761ULL; }
 
+// Older versions, and Cista++, have no reserve().
+template <typename Map, typename = void>
+struct has_reserve : std::false_type {};
+template <typename Map>
+struct has_reserve<Map, std::void_t<decltype(std::declval<Map&>().reserve(1U))>>
+    : std::true_type {};
+
+template <typename Map>
+void reserve(Map& m, std::uint32_t const n, std::uint32_t const capacity) {
+  if constexpr (has_reserve<Map>::value) {
+    m.reserve(n);
+  } else {
+    m.resize(capacity);
+  }
+}
+
 void add_hash_map(std::vector<benchmark>& b) {
   using map = data::hash_map<std::uint64_t, entry>;
   constexpr auto const n = 200'000U;
@@ -117,10 +135,10 @@ void add_hash_map(std::vector<benchmark>& b) {
                  reuse_memory();
                  return checksum(*out);
                }});
-  // As if the number of entries was known: one allocation, no growth.
+  // The number of entries is known: one allocation, no growth.
   b.push_back({"hash-map", "insert-sized", n, clear_out,
                [=]() {
-                 out->resize(262'143U);
+                 reserve(*out, n, 262'143U);
                  fill(*out);
                },
                check_out});
@@ -159,31 +177,73 @@ void add_hash_map(std::vector<benchmark>& b) {
                },
                [=]() { return *sum; }});
 
-  // Every entry is deleted after 1,000 others have been added. What is left
+  // Every entry is deleted after n_live others have been added. What is left
   // behind is part of what would be saved.
-  constexpr auto const n_live = 1'000U;
-  constexpr auto const n_inserts = 1'000'000U;
-  b.push_back({"hash-map", "insert-erase", n_inserts,
-               [=]() {
-                 *out = map{};
-                 for (auto i = 0U; i != n_live; ++i) {
-                   out->emplace(i, entry{i, i + 1U, 0.5});
-                 }
-               },
-               [=]() {
-                 for (auto i = n_live; i != n_live + n_inserts; ++i) {
-                   out->emplace(i, entry{i, i + 1U, 0.5});
-                   out->erase(std::uint64_t{i - n_live});
-                 }
-               },
-               [=]() {
-                 std::printf(
-                     "# hash-map insert-erase: %llu slots for %llu "
-                     "entries\n",
-                     static_cast<unsigned long long>(out->capacity()),
-                     static_cast<unsigned long long>(out->size()));
-                 return checksum(*out);
-               }});
+  auto const check_slots = [=](char const* operation) {
+    return [=]() {
+      std::printf("# hash-map %s: %llu slots for %llu entries\n", operation,
+                  static_cast<unsigned long long>(out->capacity()),
+                  static_cast<unsigned long long>(out->size()));
+      return checksum(*out);
+    };
+  };
+  auto const add_insert_erase = [&](char const* operation,
+                                    std::uint32_t const n_live) {
+    constexpr auto const n_inserts = 1'000'000U;
+    b.push_back({"hash-map", operation, n_inserts,
+                 [=]() {
+                   *out = map{};
+                   for (auto i = 0U; i != n_live; ++i) {
+                     out->emplace(i, entry{i, i + 1U, 0.5});
+                   }
+                 },
+                 [=]() {
+                   for (auto i = n_live; i != n_live + n_inserts; ++i) {
+                     out->emplace(i, entry{i, i + 1U, 0.5});
+                     out->erase(std::uint64_t{i - n_live});
+                   }
+                 },
+                 check_slots(operation)});
+  };
+  add_insert_erase("insert-erase", 1'000U);
+  // The same with a table that does not fit into the L2 cache.
+  add_insert_erase("insert-erase-large", 150'000U);
+
+  // All entries are deleted, then others are added, ten times.
+  auto const add_refill = [&](char const* operation,
+                              std::uint32_t const n_live) {
+    constexpr auto const rounds = 10U;
+    auto const add = [=](std::uint32_t const from) {
+      for (auto i = from; i != from + n_live; ++i) {
+        out->emplace(key(i), entry{i, i + 1U, 0.5});
+      }
+    };
+    b.push_back({"hash-map", operation, n_live * rounds,
+                 [=]() {
+                   *out = map{};
+                   add(0U);
+                 },
+                 [=]() {
+                   for (auto r = 0U; r != rounds; ++r) {
+                     for (auto i = 0U; i != n_live; ++i) {
+                       out->erase(key(r * n_live + i));
+                     }
+                     add((r + 1U) * n_live);
+                   }
+                 },
+                 check_slots(operation)});
+  };
+  add_refill("refill", 50'000U);
+  add_refill("refill-large", 150'000U);
+
+  // A copy does not need the slots of the deleted entries.
+  auto const with_deleted = std::make_shared<map>(*full);
+  for (auto i = 0U; i != n; i += 4U) {
+    with_deleted->erase(key(i));
+  }
+  b.push_back({"hash-map", "copy-with-deleted", 3U * n / 4U, clear_out,
+               [=]() { *out = map{*with_deleted}; },
+               check_slots("copy-with-deleted")});
 }
 
 struct string_maps {
