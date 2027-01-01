@@ -481,8 +481,9 @@ classes do not inherit the hook.
 **Files and memory:**
 
 - **Saving to a `cista::file`** keeps up to 4 MB of the output in memory until
-  `serialize()` returns, and writes large arrays after their elements (section 10.5). So `serialize()` may only notice at its end that
-  the disk is full. It throws the same exceptions as before.
+  `serialize()` returns, and writes large arrays after their elements (section 10.5). So
+  `serialize()` may only notice at its end that the disk is full. It throws the same
+  exceptions as before.
 - **Memory blocks of 4 MB or more** ask Linux for pages of 2 MB (section 10.5). They can
   take up to 2 MB more memory than they need. `CISTA_NO_HUGE_PAGES` turns this off.
 
@@ -828,6 +829,15 @@ capacity goes, and sets the new size once.
   the standard library in use. If that fails, and in the debug modes of libstdc++,
   everything is written as in the other builds.
 
+**Mapped files.** In a new mapping, the system has to prepare each page at its first use, and
+a mapping that grows has to be made again. If a `cista::buf<cista::mmap>` has no unused space,
+the engine therefore writes to the file, as for a `cista::file` (section 10.5), and maps it
+once at the end. Both show the same bytes, because the system keeps them only once. If the
+disk is full, `serialize()` throws, and the file has the same content as before. Writing to
+the mapping would end the program with a signal. If there is unused space, from `reserve()`
+or from saving before, its pages may already be there, so the engine writes to the mapping.
+For a new file, it is faster not to call `reserve()`. There is no such way on Windows.
+
 **Loading scattered blocks ahead** (`engine/prefetch.h`). After sorting, for example, the
 blocks that the elements of a vector own are anywhere in memory, and the processor cannot
 know which one is next. So the blocks of the next 16 elements are loaded together. This
@@ -1149,7 +1159,7 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros |
 | `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know. They do not depend on where the blocks are in memory |
 | `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Random writes to the cache give the same bytes as in memory. Errors of a full disk are reported, wherever they happen. After an exception, a file does not use the object any more |
-| `mmap_test.cc` | The file has its final size and content when the mapping is destroyed |
+| `mmap_test.cc` | The file has its final size and content when the mapping is destroyed; saving behind other content, with and without unused space; a full disk leaves the file as it was |
 | `deep_check_test.cc` | `DEEP_CHECK` checks targets that are next to each other, in the last byte, or at the same address with several types, also if there are many. With `UNCHECKED`, a target can be outside of the buffer |
 | `visited_objects_test.cc` | The set and the bits of `DEEP_CHECK` together remember the same objects as a plain `std::set`, also for addresses outside of the buffer and without alignment |
 | `indexed_pointer_test.cc` | Pointers into many indexed vectors are found, whatever the order of their memory, and also if the element is saved a second time later |

@@ -1,6 +1,13 @@
+#ifdef __linux__
+#include <csignal>
+
+#include <sys/resource.h>
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -414,3 +421,284 @@ TEST_CASE("mmap: the file is complete when the mapping is destroyed") {
 
   CHECK(std::remove(FILENAME) == 0);
 }
+
+namespace append_to_mapping {
+
+namespace data = cista::offset;
+
+struct alignas(64) large_alignment {
+  std::uint64_t a_, b_, c_, d_, e_, f_, g_, h_;
+};
+
+struct item {
+  std::uint64_t id_;
+};
+
+// Everything that is saved in its own way: vectors with and without offsets in
+// them, pointers forward and backward, and a large alignment.
+struct content {
+  data::ptr<item> to_last_;
+  data::vector<std::uint8_t> bytes_;
+  data::vector<data::string> names_;
+  data::vector<data::unique_ptr<large_alignment>> aligned_;
+  data::vector<data::unique_ptr<item>> items_;
+  data::vector<data::ptr<item>> ptrs_;
+  data::hash_map<std::uint32_t, data::vector<std::uint32_t>> map_;
+};
+
+void fill(content& x, unsigned const n) {
+  for (auto i = 0U; i != n; ++i) {
+    x.bytes_.push_back(static_cast<std::uint8_t>(i));
+    x.names_.emplace_back("a name that is not stored in the string");
+    x.items_.emplace_back(data::make_unique<item>(item{i}));
+    if (i % 100U == 0U) {
+      x.aligned_.emplace_back(data::make_unique<large_alignment>(
+          large_alignment{i, 1U, 2U, 3U, 4U, 5U, 6U, 7U}));
+      x.map_[i].resize(i % 7U, i);
+    }
+  }
+  for (auto i = 0U; i != n; ++i) {
+    x.ptrs_.emplace_back(x.items_[(i * 7U) % n].get());
+  }
+  x.to_last_ = n == 0U ? nullptr : x.items_.back().get();
+}
+
+std::string content_of(char const* const path) {
+  auto const b = cista::file{path, "r"}.content();
+  return {b.begin(), b.end()};
+}
+
+void create(char const* const path, std::string const& s) {
+  auto f = cista::file{path, "w+"};
+  f.write(s.data(), s.size(), 1U);
+}
+
+// What a file contains after saving x behind other content.
+template <cista::mode Mode>
+std::string expected_file(std::string const& before, content const& x) {
+  constexpr auto const FILENAME = "mmap_append_expected.bin";
+  create(FILENAME, before);
+  {
+    auto f = cista::file{FILENAME, "r+"};
+    cista::serialize<Mode>(f, x);
+  }
+  auto result = content_of(FILENAME);
+  std::remove(FILENAME);
+  return result;
+}
+
+}  // namespace append_to_mapping
+
+// A mapping without unused space has to grow, so its file can be written
+// instead. What is already in the file must not matter.
+TEST_CASE("mmap: save behind other content") {
+  using namespace append_to_mapping;
+  constexpr auto const MODE =
+      cista::mode::WITH_INTEGRITY | cista::mode::ZERO_PADDING;
+  constexpr auto const FILENAME = "mmap_append.bin";
+
+  for (auto const n : {0U, 1U, 300U, 20'000U}) {
+    auto x = content{};
+    fill(x, n);
+    for (auto const n_before : {0U, 1U, 63U, 4'096U, 5'000U, 300'001U}) {
+      CAPTURE(n);
+      CAPTURE(n_before);
+      auto const before = std::string(n_before, 'b');
+      auto const once = expected_file<MODE>(before, x);
+      auto const twice = expected_file<MODE>(once, x);
+
+      for (auto const has_space : {false, true}) {
+        CAPTURE(has_space);
+        create(FILENAME, before);
+        {
+          auto m = cista::buf<cista::mmap>{
+              cista::mmap{FILENAME, cista::mmap::protection::MODIFY}};
+          if (has_space) {
+            m.buf_.reserve(n_before + 1U);
+          }
+          // Changes that only the mapping has seen.
+          if (n_before != 0U) {
+            m.buf_[0U] = 'c';
+            m.buf_[n_before - 1U] = 'd';
+          }
+          cista::serialize<MODE>(m, x);
+          REQUIRE(m.size() == once.size());
+          if (n_before != 0U) {
+            CHECK(m.buf_[0U] == (n_before == 1U ? 'd' : 'c'));
+            CHECK(m.buf_[n_before - 1U] == 'd');
+            m.buf_[0U] = 'b';
+            m.buf_[n_before - 1U] = 'b';
+          }
+          CHECK(m.buf_.view() == once);
+
+          cista::serialize<MODE>(m, x);
+          REQUIRE(m.size() == twice.size());
+          CHECK(m.buf_.view() == twice);
+
+          // The mapping can still be changed and resized.
+          m.buf_.resize(twice.size() + 3U);
+          std::memcpy(m.buf_.data() + twice.size(), "end", 3U);
+        }
+        CHECK(content_of(FILENAME) == twice + "end");
+      }
+    }
+  }
+
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+// Whoever has a mapping with enough space can keep pointers into it.
+TEST_CASE("mmap: saving into reserved space does not move the mapping") {
+  using namespace append_to_mapping;
+  constexpr auto const FILENAME = "mmap_append_reserved.bin";
+  {
+    auto x = content{};
+    fill(x, 100U);
+    auto m = cista::buf<cista::mmap>{cista::mmap{FILENAME}};
+    m.reserve(1U << 20U);
+    auto const* const base = m.buf_.data();
+    cista::serialize(m, x);
+    cista::serialize(m, x);
+    CHECK(m.buf_.data() == base);
+
+    m.reset();
+    cista::serialize(m, x);
+    CHECK(m.buf_.data() == base);
+    CHECK(m.buf_.view() == expected_file<cista::mode::NONE>("", x));
+  }
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+TEST_CASE("mmap: save to a temporary file") {
+  using namespace append_to_mapping;
+  auto x = content{};
+  fill(x, 1'000U);
+  auto m = cista::buf<cista::mmap>{
+      cista::mmap{".", cista::mmap::protection::TMPFILE}};
+  cista::serialize(m, x);
+  auto const& y = *cista::deserialize<content>(m.buf_);
+  CHECK(y.names_ == x.names_);
+  CHECK(y.to_last_->id_ == 999U);
+}
+
+TEST_CASE("mmap: nothing is saved to a mapping for reading") {
+  using namespace append_to_mapping;
+  constexpr auto const FILENAME = "mmap_append_read_only.bin";
+  auto x = content{};
+  fill(x, 10U);
+  for (auto const& before : {std::string{}, std::string{"before"}}) {
+    create(FILENAME, before);
+    for (auto const prot : {cista::mmap::protection::READ,
+                            cista::mmap::protection::COPY_ON_WRITE}) {
+      auto m = cista::buf<cista::mmap>{cista::mmap{FILENAME, prot}};
+      CHECK_THROWS_AS(cista::serialize(m, x), cista::cista_exception);
+      CHECK(m.buf_.view() == before);
+    }
+    CHECK(content_of(FILENAME) == before);
+  }
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+// A function for mappings is still called with a mapping.
+namespace append_to_mapping {
+
+struct for_mappings {
+  std::uint32_t x_{1U};
+};
+
+template <cista::mode Mode>
+void serialize(cista::serialization_context<cista::buf<cista::mmap>, Mode>& c,
+               for_mappings const* const x, cista::offset_t const pos) {
+  c.write(pos, x->x_ + 1U);
+}
+
+struct holds_for_mappings {
+  data::vector<for_mappings> v_;
+};
+
+}  // namespace append_to_mapping
+
+TEST_CASE("mmap: functions of the user for mappings") {
+  using namespace append_to_mapping;
+  constexpr auto const FILENAME = "mmap_append_own_function.bin";
+  {
+    auto x = holds_for_mappings{};
+    x.v_.resize(3U);
+    auto m = cista::buf<cista::mmap>{cista::mmap{FILENAME}};
+    cista::serialize(m, x);
+    std::uint32_t last{};
+    REQUIRE(m.size() >= sizeof(last));
+    std::memcpy(&last, m.buf_.end() - sizeof(last), sizeof(last));
+    CHECK(last == 2U);
+  }
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+#ifdef __linux__
+// If there is no space, the file keeps what it had. If the engine saves to the
+// file, nothing is added either. A limit for the size of files has the same
+// effect as a full disk.
+TEST_CASE("mmap: no space left while saving") {
+  using namespace append_to_mapping;
+  constexpr auto const MODE =
+      cista::mode::WITH_INTEGRITY | cista::mode::ZERO_PADDING;
+  constexpr auto const FILENAME = "mmap_append_no_space.bin";
+
+  struct rlimit old{};
+  auto const has_limit = ::getrlimit(RLIMIT_FSIZE, &old) == 0;
+  REQUIRE(has_limit);
+  auto* const handler = std::signal(SIGXFSZ, SIG_IGN);
+  auto const set_limit = [&](std::size_t const n) {
+    auto l = old;
+    l.rlim_cur = static_cast<rlim_t>(n);
+    return ::setrlimit(RLIMIT_FSIZE, &l) == 0;
+  };
+
+  // Larger than the cache: the error can come long before the end.
+  auto x = content{};
+  fill(x, 60'000U);
+  auto other = content{};
+  fill(other, 1'234U);
+  for (auto const& before : {std::string{}, std::string(5'000U, 'b')}) {
+    auto const expected = expected_file<MODE>(before, x);
+    auto const other_expected = expected_file<MODE>(before, other);
+    // The last one has space for the file, but not for the larger mapping.
+    for (auto const limit : {before.size() + 1U, before.size() + 2U,
+                             expected.size() / 2U, expected.size() / 2U + 1U,
+                             expected.size() - 1U, expected.size() + 1U}) {
+      CAPTURE(before.size());
+      CAPTURE(limit);
+      create(FILENAME, before);
+      {
+        auto m = cista::buf<cista::mmap>{
+            cista::mmap{FILENAME, cista::mmap::protection::MODIFY}};
+        auto const is_set = set_limit(limit);
+        CHECK_THROWS_AS(cista::serialize<MODE>(m, x), cista::cista_exception);
+        ::setrlimit(RLIMIT_FSIZE, &old);
+        REQUIRE(is_set);
+#if CISTA_HAS_REFLECTION && !defined(CISTA_NO_DIRECT_SAVE)
+        CHECK(m.size() == before.size());
+        if (limit < expected.size()) {
+          // The mapping can still be used.
+          CHECK(m.buf_.view() == before);
+          if (limit % 2U == 0U) {
+            cista::serialize<MODE>(m, other);
+            CHECK(m.buf_.view() == other_expected);
+            m.buf_.resize(before.size());
+          }
+        }
+#endif
+      }
+      auto const after = content_of(FILENAME);
+#if CISTA_HAS_REFLECTION && !defined(CISTA_NO_DIRECT_SAVE)
+      CHECK(after.size() == before.size());
+#endif
+      CHECK(after.compare(0U, before.size(), before) == 0);
+    }
+  }
+
+  ::setrlimit(RLIMIT_FSIZE, &old);
+  std::signal(SIGXFSZ, handler);
+  CHECK(std::remove(FILENAME) == 0);
+}
+#endif
