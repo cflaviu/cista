@@ -284,6 +284,45 @@ TEST_CASE("small objects are written behind the content of a file") {
   CHECK(std::remove(FILENAME) == 0);
 }
 
+// The gap that an alignment needs can be larger than one block of zeros.
+TEST_CASE("gaps in a file are filled with zeros") {
+  constexpr auto const FILENAME = "file_gaps.bin";
+
+  auto const number = std::uint64_t{0x0123456789ABCDEFU};
+  for (auto alignment = std::size_t{1U}; alignment <= 4096U; alignment *= 2U) {
+    CAPTURE(alignment);
+    for (auto const size :
+         {std::size_t{0U}, std::size_t{1U}, alignment / 2U, alignment - 1U,
+          alignment, alignment + 1U, 2U * alignment + 17U}) {
+      CAPTURE(size);
+      auto expected = std::vector<std::uint8_t>(size, 0xAAU);
+      auto f = file{FILENAME, "w+"};
+      if (size != 0U) {
+        f.write(expected.data(), size, 1U);
+      }
+      for (auto const caching : {false, true}) {
+        CAPTURE(caching);
+        if (caching) {
+          f.start_caching();
+        }
+        for (auto i = 0U; i != 3U; ++i) {
+          auto const start =
+              (expected.size() + alignment - 1U) / alignment * alignment;
+          expected.resize(start + sizeof(number));
+          std::memcpy(&expected[start], &number, sizeof(number));
+          CHECK(f.write(&number, sizeof(number), alignment) ==
+                static_cast<offset_t>(start));
+          CHECK(f.size_ == expected.size());
+        }
+      }
+      f.flush();
+      CHECK(is_equal(f.content(), expected));
+    }
+  }
+
+  CHECK(std::remove(FILENAME) == 0);
+}
+
 // Random writes, compared with the same writes to memory: with and without an
 // alignment, up to several blocks at once, with values that are in two blocks.
 TEST_CASE("cached writes to a file") {
@@ -301,7 +340,7 @@ TEST_CASE("cached writes to a file") {
   auto const append = [&](std::size_t const max_size) {
     auto const size = std::size_t{1U + below(max_size)};
     auto const from = static_cast<std::ptrdiff_t>(below(src.size() - size));
-    auto const alignment = std::size_t{1U} << below(5U);
+    auto const alignment = std::size_t{1U} << below(8U);
     auto const pos = (expected.size() + alignment - 1U) / alignment * alignment;
     CHECK(f.write(&src[static_cast<std::size_t>(from)], size, alignment) ==
           static_cast<offset_t>(pos));
@@ -379,7 +418,7 @@ struct random_writer {
   }
 
   void append(std::size_t const size) {
-    auto const alignment = std::size_t{1U} << below(5U);
+    auto const alignment = std::size_t{1U} << below(8U);
     auto const* const from = make_source(size);
     expect(f_.write(from, size, alignment), from, size, alignment);
   }
