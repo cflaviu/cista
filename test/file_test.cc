@@ -904,4 +904,38 @@ TEST_CASE("large arrays in a file: no space left, wherever it happens") {
   CHECK(std::filesystem::file_size(FILENAME) == size);
   CHECK(std::remove(FILENAME) == 0);
 }
+
+// The cache is written before the checksum is computed from the file.
+TEST_CASE("no space left for a file with a checksum") {
+  constexpr auto const MODE = mode::WITH_INTEGRITY;
+  constexpr auto const FILENAME = "file_no_space_checksum.bin";
+  auto x = offset::vector<std::uint32_t>{};
+  x.resize(10000U, 7U);
+  auto const size = cista::serialize<MODE>(x).size();
+  auto const space = file_size_limit{};
+  for (auto const limit : {std::size_t{1U}, size - 1U, size}) {
+    CAPTURE(limit);
+    auto f = file{FILENAME, "w+"};
+    REQUIRE(space.set(limit));
+    if (limit < size) {
+      CHECK_THROWS_AS(cista::serialize<MODE>(f, x), cista_exception);
+    } else {
+      CHECK_NOTHROW(cista::serialize<MODE>(f, x));
+    }
+  }
+  CHECK(std::filesystem::file_size(FILENAME) == size);
+  CHECK(std::remove(FILENAME) == 0);
+}
+
+TEST_CASE("a checksum needs a file that can be read") {
+  constexpr auto const FILENAME = "file_write_only_checksum.bin";
+  auto x = offset::vector<std::uint32_t>{};
+  x.resize(10U, 7U);
+  {
+    auto f = file{FILENAME, "w"};
+    CHECK_THROWS_AS(cista::serialize<mode::WITH_INTEGRITY>(f, x),
+                    cista_exception);
+  }
+  CHECK(std::remove(FILENAME) == 0);
+}
 #endif

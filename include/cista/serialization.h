@@ -243,7 +243,7 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
     return this->vector_ranges_.offset_of(ptr_cast(ptr));
   }
 
-  std::uint64_t checksum(offset_t const from) const noexcept {
+  std::uint64_t checksum(offset_t const from) const {
     return t_.checksum(from);
   }
 
