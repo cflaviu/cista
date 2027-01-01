@@ -4,6 +4,7 @@
 #include <cstring>
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <random>
@@ -1397,4 +1398,128 @@ TEST_SUITE("rtree") {
     check(std::integral_constant<mode, mode::ZERO_PADDING>{});
   }
 #endif
+}
+
+namespace geometry_test {
+
+template <typename T, std::uint32_t Dims>
+using tree = cista::raw::rtree<std::uint32_t, Dims, T>;
+
+// What the functions of a rectangle have to return, one number after the other.
+template <typename Rect>
+bool intersects(Rect const& a, Rect const& b) {
+  for (auto i = 0U; i != a.min_.size(); ++i) {
+    if (b.min_[i] > a.max_[i] || b.max_[i] < a.min_[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+template <typename Rect>
+bool contains(Rect const& a, Rect const& b) {
+  for (auto i = 0U; i != a.min_.size(); ++i) {
+    if (b.min_[i] < a.min_[i] || b.max_[i] > a.max_[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename T>
+std::vector<T> special_values() {
+  using limits = std::numeric_limits<T>;
+  auto v = std::vector<T>{
+      T{0}, T{1}, T{2}, T{3}, limits::max(), limits::lowest(), limits::min()};
+  if constexpr (std::is_floating_point_v<T>) {
+    for (auto const x :
+         {T{-0.0}, T{-1.5}, limits::infinity(), -limits::infinity(),
+          limits::quiet_NaN(), limits::denorm_min()}) {
+      v.push_back(x);
+    }
+  }
+  return v;
+}
+
+// Also numbers that are not a number: a comparison with them is false. And
+// rectangles whose minimum is larger than their maximum.
+template <typename T, std::uint32_t Dims>
+void check_rects() {
+  using rect = typename tree<T, Dims>::rect;
+  auto const values = special_values<T>();
+  auto gen = std::mt19937{1U};
+  auto const make = [&]() -> rect {
+    auto r = rect{};
+    for (auto i = 0U; i != Dims; ++i) {
+      r.min_[i] = values[gen() % values.size()];
+      r.max_[i] = values[gen() % values.size()];
+    }
+    return r;
+  };
+  auto n_wrong = 0U;
+  for (auto i = 0U; i != 100'000U; ++i) {
+    auto const a = make();
+    auto const b = make();
+    n_wrong += a.intersects(b) == intersects(a, b) ? 0U : 1U;
+    n_wrong += a.contains(b) == contains(a, b) ? 0U : 1U;
+  }
+  CHECK(n_wrong == 0U);
+}
+
+// The first of the entries that need the smallest enlargement. The numbers are
+// small integers: the result is exact, and there are many ties.
+template <typename T, std::uint32_t Dims>
+void check_choice() {
+  using tree_t = tree<T, Dims>;
+  auto gen = std::mt19937{1U};
+  auto const make = [&]() -> typename tree_t::rect {
+    auto r = typename tree_t::rect{};
+    for (auto i = 0U; i != Dims; ++i) {
+      r.min_[i] = static_cast<T>(gen() % 10U);
+      r.max_[i] = r.min_[i] + static_cast<T>(gen() % 5U);
+    }
+    return r;
+  };
+  for (auto run = 0U; run != 2'000U; ++run) {
+    auto n = typename tree_t::node{};
+    n.count_ = static_cast<decltype(n.count_)>(1U + run % n.rects_.size());
+    for (auto i = 0U; i != n.count_; ++i) {
+      n.rects_[i] = make();
+    }
+    auto const inserted = make();
+    auto best = 0U;
+    auto best_enlargement = std::numeric_limits<double>::max();
+    for (auto i = 0U; i != n.count_; ++i) {
+      auto area = 1.0;
+      auto united_area = 1.0;
+      for (auto d = 0U; d != Dims; ++d) {
+        auto const& r = n.rects_[i];
+        area *= static_cast<double>(r.max_[d] - r.min_[d]);
+        united_area *=
+            static_cast<double>(std::max(r.max_[d], inserted.max_[d]) -
+                                std::min(r.min_[d], inserted.min_[d]));
+      }
+      if (united_area - area < best_enlargement) {
+        best = i;
+        best_enlargement = united_area - area;
+      }
+    }
+    CHECK(n.choose_least_enlargement(inserted) == best);
+  }
+}
+
+}  // namespace geometry_test
+
+TEST_CASE("rtree: rectangles are compared number by number") {
+  geometry_test::check_rects<float, 2U>();
+  geometry_test::check_rects<float, 1U>();
+  geometry_test::check_rects<float, 3U>();
+  geometry_test::check_rects<double, 2U>();
+  geometry_test::check_rects<std::int32_t, 2U>();
+}
+
+TEST_CASE("rtree: the entry with the least enlargement") {
+  geometry_test::check_choice<float, 2U>();
+  geometry_test::check_choice<float, 3U>();
+  geometry_test::check_choice<double, 2U>();
+  geometry_test::check_choice<std::int32_t, 2U>();
 }

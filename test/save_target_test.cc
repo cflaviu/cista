@@ -362,6 +362,34 @@ TEST_CASE("the same bytes for every target: scattered blocks") {
   }
 }
 
+// The elements have vectors of their own, with fewer and with more elements
+// than are loaded ahead. All of them are at random places.
+TEST_CASE("the same bytes for every target: scattered blocks in two levels") {
+  struct owner {
+    std::uint64_t id_;
+    data::vector<data::string> texts_;
+    data::unique_ptr<item> item_;
+  };
+  for (auto const n : {1U, 5U, 6U, 7U, 8U, 16U, 17U, 50U}) {
+    auto x = data::vector<owner>{};
+    for (auto i = 0U; i != n; ++i) {
+      auto const order = i * 7U % n;
+      x.emplace_back(owner{order, {}, {}});
+      for (auto j = 0U; j != order * 5U % 19U; ++j) {
+        x.back().texts_.emplace_back(text(j));
+      }
+      if (order % 3U != 0U) {
+        x.back().item_ = data::make_unique<item>(make_item(order));
+      }
+    }
+    for (auto i = 0U; i != n; ++i) {
+      std::swap(x[i], x[i * 11U % n]);
+    }
+    check_targets<cista::mode::NONE>(x);
+    check_targets<cista::mode::SERIALIZE_BIG_ENDIAN>(x);
+  }
+}
+
 TEST_CASE("the same bytes for every target: growing often") {
   auto v = data::vector<item>{};
   for (auto i = 0U; i != 20000U; ++i) {

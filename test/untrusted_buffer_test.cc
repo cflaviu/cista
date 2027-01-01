@@ -305,6 +305,38 @@ TEST_CASE("untrusted: bool is neither 0 nor 1") {
   }
 }
 
+// Wherever it is: at the start, in the middle, or in the last few elements.
+TEST_CASE("untrusted: every bool of a vector and of an array is checked") {
+  struct with_array {
+    data::array<bool, 37U> x_{};
+    std::uint8_t last_{200U};  // not a bool
+  };
+  auto const check = [](auto& x, auto&& get_bools, std::size_t const size) {
+    using T = cista::decay_t<decltype(x)>;
+    auto const buf = serialize_valid(x);
+    for (auto i = std::size_t{0U}; i != size; ++i) {
+      CAPTURE(size);
+      CAPTURE(i);
+      for (auto const value : {2, 3, 0x10, 0x7F, 0x80, 0x81, 0xFE, 0xFF}) {
+        auto invalid = buf;
+        std::memset(get_bools(root<T>(invalid)) + i, value, 1U);
+        check_rejected<T>(invalid);
+      }
+    }
+  };
+
+  for (auto const size : {1U, 7U, 8U, 9U, 15U, 16U, 17U, 33U, 70U}) {
+    auto v = data::vector<bool>{};
+    for (auto i = 0U; i != size; ++i) {
+      v.push_back(i % 3U == 0U);
+    }
+    check(v, [](auto* x) { return x->data(); }, size);
+  }
+  auto a = with_array{};
+  a.x_[5U] = a.x_[36U] = true;
+  check(a, [](auto* x) { return x->x_.data(); }, a.x_.size());
+}
+
 // Raw pointers are stored as offsets, deserialize replaces them. Here, the
 // vector of pointers b_ refers to the size of the vector a_, which was checked
 // before: replacing the "pointer" writes an address into the size.
