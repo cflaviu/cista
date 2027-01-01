@@ -2229,6 +2229,95 @@ CISTA_FORCE_INLINE void convert_own_ptr(Ctx const& c, T* el, Object) {
   convert_endian_and_ptr(c, el);
 }
 
+// True if the bytes of n bools are all 0 or 1. Looks at 32 of them at a time,
+// and at the last 8 in one piece, even if some have had their turn.
+inline bool are_valid_bools(bool const* const first,
+                            std::size_t const n) noexcept {
+  auto const* const bytes = reinterpret_cast<std::uint8_t const*>(first);
+  if (n < 8U) {
+    for (auto i = std::size_t{0U}; i != n; ++i) {
+      if (bytes[i] > 1U) {
+        return false;
+      }
+    }
+    return true;
+  }
+  auto i = std::size_t{0U};
+  auto bits = std::uint64_t{0U};  // all bits that are set
+#if defined(__GNUC__)
+  using block = std::uint64_t __attribute__((vector_size(16)));
+  if (n >= 2U * sizeof(block)) {
+    auto x = block{};
+    auto y = block{};
+    for (; n - i >= 2U * sizeof(block); i += 2U * sizeof(block)) {
+      block next[2];
+      std::memcpy(next, bytes + i, sizeof(next));
+      x |= next[0];
+      y |= next[1];
+    }
+    x |= y;
+    bits = x[0] | x[1];
+  }
+#endif
+  auto next = std::uint64_t{0U};
+  for (; n - i > sizeof(next); i += sizeof(next)) {
+    std::memcpy(&next, bytes + i, sizeof(next));
+    bits |= next;
+  }
+  std::memcpy(&next, bytes + n - sizeof(next), sizeof(next));
+  return ((bits | next) & 0xFEFEFEFEFEFEFEFEULL) == 0U;
+}
+
+// True if loading has nothing to do for a bool but to check its value, and may
+// do this for many of them at once: there is no function of the user for it.
+template <typename Ctx>
+inline constexpr bool checks_bools_at_once_v =
+#if defined(CISTA_NO_CHECK_ELISION)
+    false;
+#else
+    is_mode_disabled(Ctx::MODE, mode::UNCHECKED) &&
+    !has_load_function<Ctx, bool>::value;
+#endif
+
+// What deserialize_children() passes to recurse(): loads one child of a Parent.
+// It has a name so that Cista's own recurse() can recognize it.
+template <typename Ctx, typename Parent>
+struct child_loader {
+  template <typename T>
+  CISTA_FORCE_INLINE void operator()(T* el) const {
+    if constexpr (has_user_load_hooks_v<Ctx, Parent> ||
+                  !des_verbatim_v<Ctx, T>) {
+      if constexpr (is_wide_v<Parent> && std::is_class_v<T>) {
+#if CISTA_HAS_REFLECTION
+        deserialize_child_out_of_line<Parent>(c_, el);
+#else
+        // Nothing depends on the parent: share the function.
+        deserialize_child_out_of_line<member_of_struct>(c_, el);
+#endif
+      } else {
+        deserialize_child<Parent>(c_, el);
+      }
+    }
+  }
+
+  // The same for n elements in a row.
+  CISTA_FORCE_INLINE void load_bools(bool const* const first,
+                                     std::size_t const n) const {
+    if constexpr (!des_children_checked_v<Ctx, Parent>) {
+      c_.check_ptr(first, n * sizeof(bool));
+    }
+    verify(are_valid_bools(first, n), "valid bool");
+  }
+
+  Ctx const& c_;
+};
+
+template <typename Fn, typename T>
+inline constexpr bool loads_bools_at_once_v = false;
+template <typename Ctx, typename Parent>
+inline constexpr bool loads_bools_at_once_v<child_loader<Ctx, Parent>, bool> =
+    checks_bools_at_once_v<Ctx>;
+
 // Deserializes the elements of an array inside of an object that has been
 // checked.
 template <typename Ctx, typename T>
@@ -2395,24 +2484,7 @@ CISTA_FORCE_INLINE void detail::deserialize_children(Ctx const& c, T* el) {
   } else {
     // With a user overload for Type, nobody has checked the children yet:
     // then even verbatim ones are visited, for their bounds check.
-    recurse(c, el, [&](auto* entry) CISTA_LAMBDA_INLINE {
-      if constexpr (detail::has_user_load_hooks_v<Ctx, Type> ||
-                    !detail::des_verbatim_v<
-                        Ctx, std::remove_pointer_t<decltype(entry)>>) {
-        using Entry = std::remove_pointer_t<decltype(entry)>;
-        if constexpr (detail::is_wide_v<Type> && std::is_class_v<Entry>) {
-#if CISTA_HAS_REFLECTION
-          detail::deserialize_child_out_of_line<Type>(c, entry);
-#else
-          // Nothing depends on the parent: share the function.
-          detail::deserialize_child_out_of_line<detail::member_of_struct>(
-              c, entry);
-#endif
-        } else {
-          detail::deserialize_child<Type>(c, entry);
-        }
-      }
-    });
+    recurse(c, el, detail::child_loader<Ctx, Type>{c});
   }
 #if CISTA_HAS_REFLECTION
   // Last: the conversion of a member could have changed another one.
@@ -2575,11 +2647,15 @@ CISTA_FORCE_INLINE
     detail::cista_overload<basic_vector<T, Ptr, Indexed, TemplateSizeType>>
     recurse(Ctx&, basic_vector<T, Ptr, Indexed, TemplateSizeType>* el,
             Fn&& fn) {
-  for (auto& m : *el) {  // NOLINT(clang-analyzer-core.NullDereference)
-    if constexpr (detail::loads_elements_ahead_v<T, Ptr<T>>) {
-      detail::prefetch_behind(&m);
+  if constexpr (detail::loads_bools_at_once_v<std::decay_t<Fn>, T>) {
+    fn.load_bools(ptr_cast(el->el_), static_cast<std::size_t>(el->used_size_));
+  } else {
+    for (auto& m : *el) {  // NOLINT(clang-analyzer-core.NullDereference)
+      if constexpr (detail::loads_elements_ahead_v<T, Ptr<T>>) {
+        detail::prefetch_behind(&m);
+      }
+      fn(&m);
     }
-    fn(&m);
   }
   return detail::overload_tag(el);
 }
@@ -3067,12 +3143,18 @@ CISTA_FORCE_INLINE bool are_children_as_predicted(
     }
     return true;
   } else if constexpr (is_vector_v<T>) {
-    for (auto& x : *el) {
-      if (!is_as_predicted(c, &x)) {
-        return false;
+    if constexpr (loads_bools_at_once_v<child_loader<Ctx, T>,
+                                        typename T::value_type>) {
+      return are_valid_bools(ptr_cast(el->el_),
+                             static_cast<std::size_t>(el->used_size_));
+    } else {
+      for (auto& x : *el) {
+        if (!is_as_predicted(c, &x)) {
+          return false;
+        }
       }
+      return true;
     }
-    return true;
   } else {
     auto r = true;
     recurse(c, el, [&](auto* child) CISTA_LAMBDA_INLINE {

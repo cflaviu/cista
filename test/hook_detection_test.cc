@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <type_traits>
 #include <utility>
 
 #ifdef SINGLE_HEADER
@@ -864,3 +865,156 @@ TEST_CASE(
 }
 
 #endif  // CISTA_HAS_REFLECTION
+
+// -- functions for bools and for vectors of bools -----------------------------
+
+// Loading checks all elements of a vector of bools at once. Not if a function
+// of the user is there to look at them.
+namespace bools {
+
+template <int I>
+struct tag {};
+template <int I>
+using vec = data::vector_map<cista::strong<std::uint32_t, tag<I>>, bool>;
+
+inline int calls = 0;
+
+// Checks nothing, not even where the elements are.
+using checks_nothing = vec<0>;
+
+template <typename Ctx>
+void check_state(Ctx const&, checks_nothing*) {
+  ++calls;
+}
+
+using visits_first = vec<1>;
+
+template <typename Ctx, typename Fn>
+void recurse(Ctx&, visits_first* el, Fn&& fn) {
+  ++calls;
+  if (!el->empty()) {
+    fn(el->data());
+  }
+}
+
+// Visits the elements of its member, but not the member: nobody has checked
+// where they are.
+struct passes_on {
+  data::vector<bool> b_;
+  std::uint32_t x_{1U};
+};
+
+template <typename Ctx, typename Fn>
+void recurse(Ctx& c, passes_on* el, Fn&& fn) {
+  ++calls;
+  cista::recurse(c, &el->b_, std::forward<Fn>(fn));
+}
+
+// Only this file uses this flag.
+inline constexpr auto const kOwnBools = cista::mode{1U << 20U};
+
+template <typename T>
+T make(std::size_t const size) {
+  auto x = T{};
+  for (auto i = std::size_t{0U}; i != size; ++i) {
+    if constexpr (std::is_same_v<T, passes_on>) {
+      x.b_.push_back(i % 3U == 0U);
+    } else {
+      x.push_back(i % 3U == 0U);
+    }
+  }
+  return x;
+}
+
+// The elements are the last bytes of the buffer, the offset to them is the
+// first value.
+inline void set_element(cista::byte_buf& buf, std::size_t const size,
+                        std::size_t const i, std::uint8_t const value) {
+  buf.at(buf.size() - size + i) = value;
+}
+
+inline void move_elements(cista::byte_buf& buf, cista::offset_t const by) {
+  auto offset = cista::offset_t{};
+  std::memcpy(&offset, buf.data(), sizeof(offset));
+  offset += by;
+  std::memcpy(buf.data(), &offset, sizeof(offset));
+}
+
+}  // namespace bools
+
+namespace cista {
+
+// Every byte is a valid bool.
+template <typename Ctx>
+std::enable_if_t<is_mode_enabled(Ctx::MODE, bools::kOwnBools)> check_state(
+    Ctx const&, bool*) {
+  ++bools::calls;
+}
+
+}  // namespace cista
+
+TEST_CASE_TEMPLATE(
+    "hooks: the elements of a vector of bools are checked if a "
+    "function of the user has not done it",
+    T, bools::checks_nothing, bools::passes_on) {
+  for (auto const size : {1U, 7U, 8U, 31U, 32U, 50U}) {
+    CAPTURE(size);
+    auto x = bools::make<T>(size);
+    auto const buf = cista::serialize(x);
+    auto valid = buf;
+    bools::calls = 0;
+    CHECK_NOTHROW(cista::deserialize<T>(valid));
+    CHECK(bools::calls != 0);
+
+    for (auto const i : {0U, size / 2U, size - 1U}) {
+      auto invalid = buf;
+      bools::set_element(invalid, size, i, 2U);
+      CHECK_THROWS(cista::deserialize<T>(invalid));
+    }
+
+    // Only the last element is outside, then all of them: behind the buffer and
+    // in front of it.
+    constexpr auto const kFar = cista::offset_t{1} << 30;
+    for (auto const by :
+         {cista::offset_t{1}, static_cast<cista::offset_t>(size), kFar,
+          -static_cast<cista::offset_t>(buf.size()), -kFar}) {
+      CAPTURE(by);
+      auto outside = buf;
+      bools::move_elements(outside, by);
+      CHECK_THROWS(cista::deserialize<T>(outside));
+    }
+  }
+}
+
+TEST_CASE("hooks: a recurse() for a vector of bools chooses the elements") {
+  using bools::visits_first;
+  for (auto const size : {1U, 7U, 8U, 50U}) {
+    CAPTURE(size);
+    auto x = bools::make<visits_first>(size);
+    auto const buf = cista::serialize(x);
+    auto first = buf;
+    bools::set_element(first, size, 0U, 200U);
+    CHECK_THROWS(cista::deserialize<visits_first>(first));
+    for (auto i = 1U; i != size; ++i) {
+      auto other = buf;
+      bools::set_element(other, size, i, 200U);
+      bools::calls = 0;
+      CHECK_NOTHROW(cista::deserialize<visits_first>(other));
+      CHECK(bools::calls == 1);
+    }
+  }
+}
+
+TEST_CASE("hooks: a check_state() for bool is called for every element") {
+  using T = data::vector<bool>;
+  for (auto const size : {1U, 7U, 8U, 50U}) {
+    CAPTURE(size);
+    auto x = bools::make<T>(size);
+    auto buf = cista::serialize(x);
+    bools::set_element(buf, size, size - 1U, 200U);
+    bools::calls = 0;
+    CHECK_NOTHROW(cista::deserialize<T, bools::kOwnBools>(buf));
+    CHECK(bools::calls == static_cast<int>(size));
+    CHECK_THROWS(cista::deserialize<T>(buf));
+  }
+}

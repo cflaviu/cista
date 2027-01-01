@@ -773,8 +773,8 @@ and one for loading collect these facts (`graph_facts`), because a walk costs mo
 time than the questions.
 
 **Switches.** `CISTA_NO_VERBATIM` turns off both verbatim analyses,
-`CISTA_NO_CHECK_ELISION` check elision, and `CISTA_NO_PTR_ELISION` pointer elision
-and the removal of the second pass. Bitwise equality has no switch.
+`CISTA_NO_CHECK_ELISION` check elision and the checks of many bools at once (section 10.5),
+and `CISTA_NO_PTR_ELISION` pointer elision and the removal of the second pass. Bitwise equality has no switch.
 
 **What each analysis contributes.** Instructions per operation at `-O2`, measured with
 these switches on 2026-12-31. The techniques of section 10.4 were on. The bytes are the
@@ -941,6 +941,10 @@ of the same one-byte characters with `memcmp`.
 Without `-mpopcnt`, GCC calls a function of its library to count bits, so `popcount` does it
 with a few shifts and additions there.
 
+**Vectors of bools.** When loading, every `bool` has to be 0 or 1. For a `vector<bool>`, this is
+checked with 32 elements at a time. If a function of yours loads a `bool` or visits the elements,
+each one is loaded by itself.
+
 **Vectors.** `erase(pos)` moves the elements behind `pos` by one, as `std::vector` does, instead
 of swapping each with the next one. For types that can be copied as bytes, this is one
 `memmove`.
@@ -1032,8 +1036,8 @@ Per workload: the time of the baseline, and the speedup.
   `msg-version-integrity`, `hash-map` and `hash-map-strings`.
 - In C++17, `rtree-file` is saved 0.04 ms slower than with Cista++ `master`, which does
   not clear deleted entries (section 10.5).
-- Loading `recs` takes 8% longer in C++17 than with Cista++ `master`, with fewer
-  instructions.
+- Loading `recs` in C++17 takes about as long as with Cista++ `master`: 0.95 and 0.93 ms at
+  `-O2`, 0.84 and 0.86 ms at `-O3`, measured on 2027-01-01.
 - Treat differences below about 10% as noise. Instruction counts are stable: the ones of
   the engine are in `tools/bench/results-engine.txt`.
 
