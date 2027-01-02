@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "cista/bit_counting.h"
 #include "cista/endian/conversion.h"
@@ -90,7 +91,7 @@ inline ctrl_counts count_ctrl_bytes(void const* const ctrl,
 }
 
 // Calls fn(i) for every slot i in use, in ascending order. Never leaves the
-// slots, whatever the bytes are.
+// slots, whatever the bytes are. If fn returns a bool, false ends the loop.
 //
 // Reload: reads the bytes again after every call. This is for loading, where
 // converting an entry of a crafted buffer could change the bytes behind it.
@@ -105,7 +106,13 @@ CISTA_FORCE_INLINE void for_each_full(void const* const ctrl,
     }
     for (auto full = ~load_ctrl_group(bytes + i) & slots; full != 0U;) {
       auto const bit = trailing_zeros(full);
-      fn(i + bit / 8U);
+      if constexpr (std::is_same_v<decltype(fn(i)), bool>) {
+        if (!fn(i + bit / 8U)) {
+          return;
+        }
+      } else {
+        fn(i + bit / 8U);
+      }
       if constexpr (Reload) {
         slots &= ~((std::uint64_t{2U} << bit) - 1U);
         full = ~load_ctrl_group(bytes + i) & slots;

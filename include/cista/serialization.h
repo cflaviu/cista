@@ -3080,7 +3080,13 @@ CISTA_FORCE_INLINE
   auto* const entries = ptr_cast(el->entries_);
   detail::for_each_full<!detail::is_predicting_v<Ctx>>(
       ptr_cast(el->ctrl_), static_cast<std::size_t>(el->capacity_),
-      [&](std::size_t const i) { fn(entries + i); });
+      [&](std::size_t const i) {
+        if constexpr (detail::is_predicting_v<Ctx>) {
+          return fn(entries + i);
+        } else {
+          fn(entries + i);
+        }
+      });
   return detail::overload_tag(el);
 }
 
@@ -3204,7 +3210,8 @@ void run_tasks(Ctx const& c, Tasks& tasks) {
 
 // ---- Loading data that are where serialize() puts them: the same steps as
 // deserialize_checked() and deserialize_children() for a predicting_context,
-// but these functions return false if something is not as predicted.
+// but these functions return false if something is not as predicted. That is
+// [[unlikely]] everywhere: GCC then keeps the code for the usual case together.
 template <mode Mode, typename T>
 CISTA_FORCE_INLINE bool is_as_predicted(predicting_context<Mode> const& c,
                                         T* el);
@@ -3225,11 +3232,11 @@ CISTA_FORCE_INLINE bool are_children_as_predicted(
       using Member = field_type_t<m>;
       if constexpr (!des_verbatim_v<Ctx, Member>) {
         if constexpr (is_wide_v<T> && std::is_class_v<Member>) {
-          if (!is_as_predicted_out_of_line(c, &(el->[:m:]))) {
+          if (!is_as_predicted_out_of_line(c, &(el->[:m:]))) [[unlikely]] {
             return false;
           }
         } else {
-          if (!is_as_predicted(c, &(el->[:m:]))) {
+          if (!is_as_predicted(c, &(el->[:m:]))) [[unlikely]] {
             return false;
           }
         }
@@ -3243,13 +3250,15 @@ CISTA_FORCE_INLINE bool are_children_as_predicted(
                              static_cast<std::size_t>(el->used_size_));
     } else {
       for (auto& x : *el) {
-        if (!is_as_predicted(c, &x)) {
+        if (!is_as_predicted(c, &x)) [[unlikely]] {
           return false;
         }
       }
       return true;
     }
   } else {
+    // A hash table stops at the first entry that is not as predicted. The other
+    // types call this for all children.
     auto r = true;
     recurse(c, el, [&](auto* child) CISTA_LAMBDA_INLINE {
       if constexpr (!des_verbatim_v<Ctx,
@@ -3259,15 +3268,17 @@ CISTA_FORCE_INLINE bool are_children_as_predicted(
         }
         r = r && !c.has_failed() && is_as_predicted(c, child);
       }
+      return r;
     });
     return r;
   }
 }
 
-// The children of a container that can contain itself. Not forced inline: a
-// recursion cannot be.
+// The children of a container that can contain itself. See
+// deserialize_elements_of().
 template <mode Mode, typename T>
-bool are_elements_as_predicted(predicting_context<Mode> const& c, T* el) {
+inline bool are_elements_as_predicted(predicting_context<Mode> const& c,
+                                      T* el) {
   auto const copy = c;  // The compiler can keep a copy in registers.
   ++copy.depth_;
   // At this depth, deserialize_checked() changes the order.
@@ -3286,7 +3297,7 @@ CISTA_FORCE_INLINE bool is_as_predicted(predicting_context<Mode> const& c,
     return true;
   } else if constexpr (std::is_array_v<Type>) {
     for (auto& entry : *el) {
-      if (!is_as_predicted(c, &entry)) {
+      if (!is_as_predicted(c, &entry)) [[unlikely]] {
         return false;
       }
     }
@@ -3294,7 +3305,7 @@ CISTA_FORCE_INLINE bool is_as_predicted(predicting_context<Mode> const& c,
   } else {
     if constexpr (picked_check_state_v<Ctx, Type> == picked::container &&
                   requires { has_predicted_state(c, el); }) {
-      if (!has_predicted_state(c, el)) {
+      if (!has_predicted_state(c, el)) [[unlikely]] {
         return false;
       }
     } else {
@@ -3305,17 +3316,17 @@ CISTA_FORCE_INLINE bool is_as_predicted(predicting_context<Mode> const& c,
       check_enum<enum_type_checks_v<typename value_t::type>>(c,
                                                              value_t::get(*el));
     }
-    if (c.has_failed()) {
+    if (c.has_failed()) [[unlikely]] {
       return false;
     }
     if constexpr (skips_children<Ctx, Type>()) {
       // Nothing to do.
     } else if constexpr (can_contain_itself<Type>::value) {
-      if (!are_elements_as_predicted(c, el)) {
+      if (!are_elements_as_predicted(c, el)) [[unlikely]] {
         return false;
       }
     } else {
-      if (!are_children_as_predicted(c, el)) {
+      if (!are_children_as_predicted(c, el)) [[unlikely]] {
         return false;
       }
     }
@@ -3373,6 +3384,50 @@ CISTA_NEVER_INLINE void deserialize_again(std::uint8_t const* from,
   deserialize_all(c, el);
 }
 
+// Loads the root object with the usual checks.
+template <mode Mode, typename T>
+CISTA_FORCE_INLINE void deserialize_root(std::uint8_t const* from,
+                                         std::uint8_t const* to, T* el) {
+  using deep_context = deep_check_context<Mode | mode::_PHASE_II>;
+
+  // Also without DEEP_CHECK, there is a second pass if the first one has
+  // converted something: that can change what it has already checked, unless
+  // the blocks are in order.
+  if constexpr (can_follow_order_v<deserialization_context<Mode>, deep_context,
+                                   decay_t<T>>) {
+    ordered_context<Mode> c{from, to, el};
+    deserialize_all(c, el);
+    if (c.is_modified_ && !c.is_in_order()) {
+      deserialize_again<deep_context>(from, to, el);
+    }
+  } else {
+    deserialization_context<Mode> c{from, to};
+    c.check_ptr(el);
+    deserialize_all(c, el);
+    if constexpr ((is_mode_enabled(Mode, mode::DEEP_CHECK) ||
+                   is_mode_disabled(Mode, mode::UNCHECKED)) &&
+                  needs_second_pass_v<deep_context, decay_t<T>>) {
+      if (is_mode_enabled(Mode, mode::DEEP_CHECK) || c.is_modified_) {
+        deserialize_again<deep_context>(from, to, el);
+      }
+    }
+  }
+}
+
+#if CISTA_HAS_REFLECTION
+
+// The same for data that are not as predicted. Inlined, it would slow down all
+// other loads: small ones take only a few nanoseconds, and would have to set up
+// its stack frame. It returns el, so that deserialize() can jump to it.
+template <mode Mode, typename T>
+CISTA_NEVER_INLINE T* deserialize_unpredicted(std::uint8_t const* from,
+                                              std::uint8_t const* to, T* el) {
+  deserialize_root<Mode>(from, to, el);
+  return el;
+}
+
+#endif
+
 }  // namespace detail
 
 template <typename T, mode const Mode = mode::NONE>
@@ -3384,37 +3439,17 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
     check<T, Mode>(from, to);
     auto const el = reinterpret_cast<T*>(from + root_start<T>(Mode));
 
-    using deep_context = deep_check_context<Mode | mode::_PHASE_II>;
 #if CISTA_HAS_REFLECTION
-    if constexpr (detail::can_predict_v<deserialization_context<Mode>,
-                                        deep_context, decay_t<T>>) {
-      if (detail::is_root_as_predicted<Mode>(from, to, el)) {
-        return el;
+    if constexpr (detail::can_predict_v<
+                      deserialization_context<Mode>,
+                      deep_check_context<Mode | mode::_PHASE_II>, decay_t<T>>) {
+      if (!detail::is_root_as_predicted<Mode>(from, to, el)) {
+        return detail::deserialize_unpredicted<Mode>(from, to, el);
       }
-    }
+    } else
 #endif
-
-    // Also without DEEP_CHECK, there is a second pass if the first one has
-    // converted something: that can change what it has already checked, unless
-    // the blocks are in order.
-    if constexpr (detail::can_follow_order_v<deserialization_context<Mode>,
-                                             deep_context, decay_t<T>>) {
-      detail::ordered_context<Mode> c{from, to, el};
-      detail::deserialize_all(c, el);
-      if (c.is_modified_ && !c.is_in_order()) {
-        detail::deserialize_again<deep_context>(from, to, el);
-      }
-    } else {
-      deserialization_context<Mode> c{from, to};
-      c.check_ptr(el);
-      detail::deserialize_all(c, el);
-      if constexpr ((is_mode_enabled(Mode, mode::DEEP_CHECK) ||
-                     is_mode_disabled(Mode, mode::UNCHECKED)) &&
-                    detail::needs_second_pass_v<deep_context, decay_t<T>>) {
-        if (is_mode_enabled(Mode, mode::DEEP_CHECK) || c.is_modified_) {
-          detail::deserialize_again<deep_context>(from, to, el);
-        }
-      }
+    {
+      detail::deserialize_root<Mode>(from, to, el);
     }
 
     return el;

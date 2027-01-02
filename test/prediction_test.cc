@@ -380,6 +380,26 @@ TEST_CASE("prediction: valid data in another order") {
   CHECK((*cista::deserialize<strings>(b))[0U] == "the other string");
 }
 
+TEST_CASE("prediction: valid plain data behind a gap") {
+  using vector = data::vector<cista::indexed<leaf>>;
+  auto x = vector{};
+  x.resize(2U);
+  x[1U].b_ = 7U;
+  auto b = serialize(x);
+  CHECK(is_predicted<vector>(b));
+
+  b.insert(begin(b) + sizeof(vector), alignof(leaf), std::uint8_t{0U});
+  root_of<vector, mode::NONE>(b)->el_.offset_ += alignof(leaf);
+  CHECK(!is_predicted<vector>(b));
+  auto const* const y = cista::deserialize<vector>(b);
+  CHECK(y == root_of<vector, mode::NONE>(b));
+  CHECK(y->size() == 2U);
+  CHECK((*y)[1U].b_ == 7U);
+
+  b.pop_back();
+  CHECK_THROWS(cista::deserialize<vector>(b));
+}
+
 struct refers_to_flag {
   auto cista_members() { return std::tie(*ptr_); }
   data::ptr<bool> ptr_;

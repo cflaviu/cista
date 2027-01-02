@@ -873,9 +873,12 @@ blocks one after the other, in the order in which `deserialize()` visits them. S
 loader knows where each block has to start. If every pointer agrees and no block ends
 behind the buffer, then all blocks are in the buffer and aligned, and no two overlap.
 These two comparisons per block replace the usual checks. If anything is different,
-loading starts again with the usual checks: they decide if the data are valid. There is
-no prediction if loading changes the buffer (`cista::raw`, `SERIALIZE_BIG_ENDIAN`), because
-it could not start again, and none with `DEEP_CHECK` if there are non-owning pointers.
+loading starts again with the usual checks: they decide if the data are valid. They are in
+a function of their own, and the code that leads to them is marked as `[[unlikely]]`. This
+keeps the code for the usual case short, which matters most for small data: they load in a
+few nanoseconds. There is no prediction if loading changes the buffer (`cista::raw`,
+`SERIALIZE_BIG_ENDIAN`), because it could not start again, and none with `DEEP_CHECK` if
+there are non-owning pointers.
 
 **One pass instead of two** (`ordered_context` in `serialization.h`). If loading converts
 something in place, the first pass finds out if the blocks are in the same order as

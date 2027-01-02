@@ -21,8 +21,14 @@
 #include "cista/containers/vector.h"
 #include "cista/force_inline.h"
 #include "cista/mode.h"
+#include "cista/reflection/backend.h"
 
 namespace cista::detail {
+
+template <typename Ctx>
+inline constexpr bool is_predicting_v = false;
+
+#if CISTA_HAS_REFLECTION
 
 // The byte of a bool: it can have any value in a crafted buffer.
 CISTA_FORCE_INLINE std::uint8_t byte_of(bool const& b) {
@@ -63,17 +69,17 @@ struct predicting_context {
     // The product and the sum have 64 bits (see can_predict_v): with an n of 32
     // bits, there can be no overflow.
     if constexpr (sizeof(N) > 4U || Size > kMaxSize) {
-      if (n > (to_ - from_) / Size) {
+      if (n > (to_ - from_) / Size) [[unlikely]] {
         return false;
       }
     }
     auto const start = (next_ + kAlignment - 1U) & ~(kAlignment - 1U);
-    if (target_of(el) != start) {
+    if (target_of(el) != start) [[unlikely]] {
       return false;
     }
     next_ = start + static_cast<std::size_t>(n) * Size;
     // (Not `return next_ <= to_`: this makes the loop of GCC slower.)
-    if (next_ > to_) {
+    if (next_ > to_) [[unlikely]] {
       return false;
     }
     return true;
@@ -117,13 +123,23 @@ struct predicting_context {
   }
 
   template <typename T>
+  static constexpr std::size_t alignment_of() {
+    if constexpr (std::is_void_v<T>) {
+      return 1U;
+    } else {
+      return std::alignment_of_v<T>;
+    }
+  }
+
+  template <typename T>
   CISTA_FORCE_INLINE void check_object(std::uintptr_t const pos,
                                        std::size_t const size) const {
     auto const buffer_size = to_ - from_;
-    require(size <= buffer_size && pos - from_ <= buffer_size - size, "");
-    if constexpr (!std::is_void_v<T>) {
-      require(pos % std::alignment_of_v<T> == 0U, "");
-    }
+    // One condition: with two of them, GCC keeps the result of the first one in
+    // memory in some loops.
+    require(size <= buffer_size && pos - from_ <= buffer_size - size &&
+                pos % alignment_of<T>() == 0U,
+            "");
   }
 
   CISTA_FORCE_INLINE void check_bool(bool const& b) const {
@@ -135,7 +151,7 @@ struct predicting_context {
   }
 
   CISTA_FORCE_INLINE void require(bool const condition, char const*) const {
-    if (!condition) {
+    if (!condition) [[unlikely]] {
       has_failed_ = true;
     }
   }
@@ -148,8 +164,6 @@ struct predicting_context {
   bool mutable has_failed_{false};
 };
 
-template <typename Ctx>
-inline constexpr bool is_predicting_v = false;
 template <mode Mode>
 inline constexpr bool is_predicting_v<predicting_context<Mode>> = true;
 template <mode Mode>
@@ -170,7 +184,7 @@ CISTA_FORCE_INLINE bool has_predicted_state(
     predicting_context<Mode> const& c,
     basic_vector<T, Ptr, Indexed, SizeType> const* el) {
   if (el->allocated_size_ != el->used_size_ ||
-      byte_of(el->self_allocated_) != 0U) {
+      byte_of(el->self_allocated_) != 0U) [[unlikely]] {
     return false;
   }
   if (el->used_size_ == 0U) {
@@ -195,7 +209,7 @@ CISTA_FORCE_INLINE bool has_predicted_state(predicting_context<Mode> const& c,
   if (is_short == 1U) {
     return true;
   }
-  if ((is_short | byte_of(el->h_.self_allocated_)) != 0U) {
+  if ((is_short | byte_of(el->h_.self_allocated_)) != 0U) [[unlikely]] {
     return false;
   }
   if (el->h_.size_ == 0U) {
@@ -203,5 +217,7 @@ CISTA_FORCE_INLINE bool has_predicted_state(predicting_context<Mode> const& c,
   }
   return c.template is_next_block<sizeof(CharT)>(el->h_.ptr_, el->h_.size_);
 }
+
+#endif
 
 }  // namespace cista::detail
