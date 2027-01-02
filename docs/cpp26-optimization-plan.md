@@ -298,7 +298,8 @@ Rules for every phase:
    `compare.py --tolerance 0.01 --slack 2`. Use the same benchmark files for both: adding
    workloads changed `strings load` by 15%, because GCC inlined differently. Every line that
    still reports `SLOWER` needs a reason in the commit message, or the change is dropped.
-3. The gates of the CI pass, at `-O2` and `-O3`.
+3. The gates of the CI pass, at `-O2` and `-O3`. Count with `count_instructions.py` for them, as the
+   CI does: callgrind counts more than the hardware for copies of large blocks.
 4. Containers are built by every compiler, so their changes need C++17, Clang, MSVC and 32 bits.
    Changes in the engine are for GCC with reflection.
 5. All tests pass in C++17, C++26 and with the single header, with valgrind, and with the address
@@ -331,9 +332,23 @@ have a limit in `exceptions.txt` until they are fixed.
 | `padded-zero-padding` | +30% (`-O2`), +70% in C++17 | half | phase 2, steps 2 and 3: done, limit removed |
 | `recs-mmap` | +11% (`-O3`) | same | phase 3, steps 2 and 3: done, 8× faster, limit raised |
 | `indexed-vectors` | +6% (`-O3`, C++17) | same | phase 2, step 4: done, 4× faster, limit stays |
-| `indexed-vectors-in-turns` | +9% (`-O3`, C++17) | same | phase 2, step 4: done, 2.5× faster, limit stays |
+| `indexed-vectors-in-turns` | +9% (`-O3`, C++17) | same | phase 2, step 4: done, 2.5× faster, limit raised |
 
 Section 3.11 has the causes, and two more operations: `recs load` and `rtree-file save`.
+
+**New limits after phase 4:** in the first CI run with these workloads, seven operations executed
+more instructions than allowed. Three limits came from hardware counters, and four operations had
+none. None of the seven takes noticeably longer than before phase 1, so the limits were changed.
+`exceptions.txt` has the reasons.
+
+- **Raised:** `recs-file save` and `recs-mmap save` to 12 million, and
+  `indexed-vectors-in-turns save` to 145 million. The last one needed 125 to 135 million, depending
+  on the build and the heap.
+- **New:** `bools save`, `nested-strings save`, `nested-strings-shuffled save` and
+  `one-pointer-deep-check load`.
+
+In C++17 at `-O3`, `bools save` takes 0.11 ms, but 0.10 ms with Cista++ `master`. That was the same
+before phase 1.
 
 ### Phase 1: Large gains without side effects (done)
 
@@ -373,7 +388,7 @@ time as before: loading `one-pointer-deep-check` (38 to 56 instructions more) an
 - `popcount` uses bit tricks only with GCC for x86 without `-mpopcnt`. Clang and other processors
   already have a fast version.
 
-**Not tested:** MSVC and 32 bits, which are only in the CI.
+**MSVC and 32 bits:** tested by the CI after phase 4, see there.
 
 ### Phase 2: Saving, and what is behind `master` (done)
 
@@ -441,7 +456,7 @@ and after.
 next one, for the same program. Compare 20 or more processes of each version in turns. If only the
 code layout has changed, `strings save` at `-O3` still differs by 4% in both directions.
 
-**Not tested:** MSVC and 32 bits, which are only in the CI.
+**MSVC and 32 bits:** tested by the CI after phase 4, see there.
 
 ### Phase 3: Files (done)
 
@@ -531,9 +546,9 @@ for a disk that is full at any point, and for mappings with other content, with 
 space. Deliberate mistakes in each step showed that the tests notice all that change a result or a
 limit.
 
-**Not tested:** MSVC and 32 bits, which are only in the CI. On Windows, a file has no cache, so only
-step 2 changes something there. The two fixes after phase 3 were tested on Linux, with replacements
-for the Windows functions and for the allocator of MSVC. The CI has not confirmed them yet.
+**MSVC and 32 bits:** tested by the CI after phase 4, see there. On Windows, a file has no cache, so
+only step 2 changes something there. The two fixes after phase 3 were first tested on Linux, with
+replacements for the Windows functions and for the allocator of MSVC. The CI has confirmed them.
 
 ### Phase 4: Hash tables (done)
 
@@ -608,7 +623,14 @@ loading, with exceptions and failed allocations, and for tables that change for 
 deliberate mistakes, the tests notice 37. The last one only costs time. About 280,000 manipulated
 tables were loaded and changed without a crash or a lost key.
 
-**Not tested:** MSVC, Windows and 32 bits, which are only in the CI.
+**MSVC, Windows and 32 bits:** the CI has tested phases 1 to 4 on Windows with MSVC, in C++17 with
+64 and 32 bits, and all tests pass. Nothing in the library had to change for that, only three tests:
+
+- MSVC does not pass elements with an alignment of 4096 bytes by value. So `resize(n, x)` of a
+  vector does not compile there for such elements. The test also leaves this call out with 32 bits,
+  where smaller alignments may have the same problem.
+- `windows.h` defines `near` as an empty macro, so no variable can have this name.
+- On Windows, `cista::file` cannot be opened with `"w"`, only with `"r"`, `"r+"` and `"w+"`.
 
 ### Phase 5: `rtree`
 
