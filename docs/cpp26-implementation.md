@@ -147,6 +147,7 @@ C++17 implementation (section 9.1).
 | `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`, `CISTA_NO_BLOCK_ORDER`, `CISTA_NO_BYTE_PERMUTATION` | turn off one technique of section 10.4 |
 | `CISTA_ENGINE_CONSERVATIVE` | turns off all eight; the output does not change |
 | `CISTA_NO_HUGE_PAGES` | never ask Linux for pages of 2 MB, in any build (section 10.5) |
+| `CISTA_NO_SSE` | compare the rectangles of an `rtree` number by number, in any build (section 10.5) |
 | `CISTA_NO_VISITED_BITS` | `DEEP_CHECK` remembers all visited objects in a `std::set`, in any build (section 10.3) |
 
 **CUDA.** If `__CUDACC__` is defined, reflection is never used, whatever the flags.
@@ -492,6 +493,9 @@ classes do not inherit the hook.
 - **Memory blocks of 4 MB or more**, also those of vectors and hash tables, ask Linux for
   pages of 2 MB (section 10.5). They can take up to 2 MB more memory than they need.
   `CISTA_NO_HUGE_PAGES` turns this off.
+- **`rtree::search()`** may test many entries of a node before it calls your function for the
+  first of them (section 10.5). So the function must not change the tree, not even delete
+  the entry that it gets.
 
 **Stricter loading** (not with `UNCHECKED` or `CAST`):
 
@@ -513,8 +517,8 @@ classes do not inherit the hook.
   part (section 10.4).
 - **Your own containers** can have a function `bool cista_is_consistent() const`. Loading
   calls it after the members have been converted and checked.
-- **`rtree`** must have a valid structure: node kinds and sizes, links, height, number
-  of entries and the free list.
+- **`rtree`** must have a valid structure: node kinds and sizes, links, height (at most 64
+  levels), number of entries and the free list.
 
 If the flag of a container that says who owns its memory is neither 0 nor 1, the error
 is now the one for a wrong owner, such as "vec self-allocated", not "valid bool".
@@ -982,6 +986,17 @@ the data. A vector that grows to 20 million numbers takes 43 instead of 203 ms.
   there, a table with more free slots is faster. To save such a table with as few bytes as
   possible, save a copy of it.
 
+**`rtree`.** With two dimensions of `float`, a rectangle has 16 bytes, so one SSE instruction
+compares it completely (`engine/rect_filter.h`). This is for x86-64 only. All other trees compare
+number by number.
+
+- **Searching** tests up to 64 entries of a node, collects the result in a mask, and then visits
+  the hits in their order. A search can stop early, so the first entry of a leaf is tested alone,
+  and those of a branch up to the first hit. Nodes with less than 64 entries are searched one
+  entry after the other.
+- **Inserting** looks for the entry whose area grows least, four at a time and without branches.
+- The results are the same as without SSE, also for NaN, and so are the trees.
+
 **Strings.** A short string does not store its size: `size()` looks for the first 0, in two
 steps of eight bytes (little endian, characters of one byte). `==` of two short strings first
 compares their 16 bytes. If these are different, it compares the texts, because the bytes
@@ -1158,6 +1173,9 @@ python3 tools/bench/compare.py --baseline tools/bench/baseline-containers-cxx17.
   "$tmp/containers.txt"
 ```
 
+`rtree search-first` and `search-first-of-all` report `SLOWER` there. They execute more
+instructions, but do not take longer.
+
 The CMake targets are `cista-bench-runtime` and `cista-bench-containers`, with `-26` for
 C++26.
 
@@ -1184,7 +1202,7 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `container_model_test.cc` | Every container alias has a model and both type hashes; a new one fails until it is described |
 | `crafted_buffer_test.cc` | Buffers with overlapping objects are rejected, and corrupted ones never cause an access outside the buffer |
 | `loadable_types_test.cc` | One function for a type is enough to load it, also a `serialize` for one target or mode only. The value of a `strong` is converted, checked and freed, unless you have a function for the `strong` type. What to do for a target that Cista does not know |
-| `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros |
+| `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros. Searching, inserting and the resulting trees are exactly as if the rectangles were compared number by number |
 | `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know. They do not depend on where the blocks are in memory |
 | `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Random writes to the cache give the same bytes as in memory. Errors of a full disk are reported, wherever they happen. After an exception, a file does not use the object any more |
 | `mmap_test.cc` | The file has its final size and content when the mapping is destroyed; saving behind other content, with and without unused space; a full disk leaves the file as it was |
