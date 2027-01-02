@@ -7,10 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <tuple>
 #include <vector>
 
@@ -34,7 +32,9 @@
 #include "cista/engine/pointer_table.h"
 #include "cista/engine/predict.h"
 #include "cista/engine/prefetch.h"
+#include "cista/engine/range_table.h"
 #include "cista/engine/save_analysis.h"
+#include "cista/engine/visited_objects.h"
 #include "cista/exception.h"
 #include "cista/force_inline.h"
 #include "cista/free_self_allocated.h"
@@ -59,24 +59,6 @@ namespace cista {
 // =============================================================================
 // SERIALIZE
 // -----------------------------------------------------------------------------
-struct vector_range {
-  bool contains(void const* begin, void const* ptr) const noexcept {
-    auto const ptr_int = reinterpret_cast<uintptr_t>(ptr);
-    auto const from = reinterpret_cast<uintptr_t>(begin);
-    auto const to =
-        reinterpret_cast<uintptr_t>(begin) + static_cast<uintptr_t>(size_);
-    return ptr_int >= from && ptr_int < to;
-  }
-
-  offset_t offset_of(void const* begin, void const* ptr) const noexcept {
-    return start_ + static_cast<offset_t>(reinterpret_cast<uintptr_t>(ptr) -
-                                          reinterpret_cast<uintptr_t>(begin));
-  }
-
-  offset_t start_;
-  std::size_t size_;
-};
-
 namespace detail {
 
 // Bytes that belong to other members although they lie inside the object that
@@ -116,13 +98,23 @@ struct pointer_tables {
   // object is saved several times, the first one counts, so it makes no
   // difference if a pointer waits. But one to an element of an indexed vector
   // could find another object, which is saved later.
+  //
+  // In a file, they are the first ones, up to a limit: each needs 16 bytes of
+  // memory, and saving to a file should not need much.
   pending_list pending_;
+  std::size_t n_pending_{0U};  // only counted for a file
 
   // For pointers that do not wait. The first of them fills offsets_ with
   // objects_, and it gets all further objects.
   bool has_offsets_{false};
   cista::raw::hash_map<void const*, offset_t> offsets_;
-  std::map<void const*, vector_range> vector_ranges_;
+  range_table vector_ranges_;
+
+  // Out of line: most buffers do not need the table. If its code is a part of
+  // the functions that save, the compiler keeps less of them in registers.
+  CISTA_NEVER_INLINE void add_offset(void const* ptr, offset_t const pos) {
+    offsets_.emplace(ptr, pos);
+  }
 };
 
 template <>
@@ -145,9 +137,10 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
   static constexpr auto const MODE = Mode;
   static constexpr auto const TRACK_POINTERS = TrackPointers;
 
-  using in_native_order =
-      serialization_context<Target, Mode & ~mode::SERIALIZE_BIG_ENDIAN,
-                            TrackPointers>;
+  // The same without the modes that change the bytes of numbers and structs.
+  using copies_numbers = serialization_context<
+      Target, Mode & ~(mode::SERIALIZE_BIG_ENDIAN | mode::ZERO_PADDING),
+      TrackPointers>;
 
   explicit serialization_context(Target& t) : t_{t} {}
 
@@ -187,22 +180,25 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
       write(pos, convert_endian<MODE>(NULLPTR_OFFSET));
       return true;
     }
-    if constexpr (detail::is_buffer<Target>::value) {
-      if (add_pending && this->vector_ranges_.empty()) {
-        this->pending_.emplace_back(ptr_cast(ptr), pos);
-        return true;
+    if (add_pending && can_wait()) {
+      if constexpr (std::is_same_v<Target, file>) {
+        ++this->n_pending_;
       }
+      this->pending_.emplace_back(ptr_cast(ptr), pos);
+      return true;
     }
     if (!this->has_offsets_) {
       this->has_offsets_ = true;
       this->objects_.for_each([&](pending_offset const& o) {
-        this->offsets_.emplace(o.origin_ptr_, o.pos_);
+        this->add_offset(o.origin_ptr_, o.pos_);
       });
     }
-    if (auto const it = this->offsets_.find(ptr_cast(ptr));
-        it != end(this->offsets_)) {
-      write(pos, convert_endian<MODE>(it->second - pos));
-      return true;
+    if (!this->offsets_.empty()) {
+      if (auto const it = this->offsets_.find(ptr_cast(ptr));
+          it != end(this->offsets_)) {
+        write(pos, convert_endian<MODE>(it->second - pos));
+        return true;
+      }
     }
     if (auto const offset = resolve_vector_range_ptr(ptr); offset.has_value()) {
       write(pos, convert_endian<MODE>(*offset - pos));
@@ -215,26 +211,43 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
     return false;
   }
 
+  // True if a pointer can be resolved at the end, when all objects are known.
+  CISTA_FORCE_INLINE bool can_wait() const {
+    if constexpr (detail::is_buffer<Target>::value) {
+      return this->vector_ranges_.empty();
+    } else if constexpr (std::is_same_v<Target, file>) {
+      constexpr auto const kMaxPending = std::size_t{1U} << 20U;  // 16 MB
+      return !this->has_offsets_ && this->vector_ranges_.empty() &&
+             this->n_pending_ != kMaxPending && t_.can_change_quickly();
+    } else {
+      return false;
+    }
+  }
+
   // After everything has been saved.
   void resolve_pending_pointers() {
-    if constexpr (detail::is_buffer<Target>::value) {
-      CISTA_INDETERMINATE auto const table =
-          detail::pointer_table{this->objects_};
-      // From here on, offsets_ is only for what the table does not have.
-      this->has_offsets_ = true;
-      this->pending_.for_each(
-          [&](pending_offset const& p) {
-            if (auto const* const o = table.find(p.origin_ptr_); o != nullptr) {
-              write(p.pos_, convert_endian<MODE>(o->pos_ - p.pos_));
-            } else {
-              resolve_at_end(p);
-            }
-          },
-          [&](pending_offset const& p) { table.prefetch(p.origin_ptr_); });
-    } else {
-      this->pending_.for_each(
-          [&](pending_offset const& p) { resolve_at_end(p); });
+    constexpr auto const is_buffer = detail::is_buffer<Target>::value;
+    if constexpr (is_buffer || std::is_same_v<Target, file>) {
+      if (is_buffer || !this->has_offsets_) {
+        CISTA_INDETERMINATE auto const table =
+            detail::pointer_table{this->objects_};
+        // From here on, offsets_ is only for what the table does not have.
+        this->has_offsets_ = true;
+        this->pending_.for_each(
+            [&](pending_offset const& p) {
+              if (auto const* const o = table.find(p.origin_ptr_);
+                  o != nullptr) {
+                write(p.pos_, convert_endian<MODE>(o->pos_ - p.pos_));
+              } else {
+                resolve_at_end(p);
+              }
+            },
+            [&](pending_offset const& p) { table.prefetch(p.origin_ptr_); });
+        return;
+      }
     }
+    this->pending_.for_each(
+        [&](pending_offset const& p) { resolve_at_end(p); });
   }
 
   void resolve_at_end(pending_offset const& p) {
@@ -247,7 +260,7 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
 
   CISTA_FORCE_INLINE void add_object(void const* ptr, offset_t const pos) {
     if (this->has_offsets_) {
-      this->offsets_.emplace(ptr, pos);
+      this->add_offset(ptr, pos);
     } else {
       this->objects_.emplace_back(ptr, pos);
     }
@@ -255,20 +268,10 @@ struct serialization_context : detail::pointer_tables<TrackPointers> {
 
   template <typename Ptr>
   std::optional<offset_t> resolve_vector_range_ptr(Ptr ptr) {
-    if (this->vector_ranges_.empty()) {
-      return std::nullopt;
-    }
-    auto const vec_it = this->vector_ranges_.upper_bound(ptr);
-    if (vec_it == begin(this->vector_ranges_)) {
-      return std::nullopt;
-    }
-    auto const pred = std::prev(vec_it);
-    return pred->second.contains(pred->first, ptr)
-               ? std::make_optional(pred->second.offset_of(pred->first, ptr))
-               : std::nullopt;
+    return this->vector_ranges_.offset_of(ptr_cast(ptr));
   }
 
-  std::uint64_t checksum(offset_t const from) const noexcept {
+  std::uint64_t checksum(offset_t const from) const {
     return t_.checksum(from);
   }
 
@@ -304,31 +307,90 @@ struct protect_shared_bytes {
   protected_bytes node_;
 };
 
-// mode::ZERO_PADDING: bytes that carry no data are written as 0.
+template <typename Target>
+struct is_buf : std::false_type {};
+
+template <typename Buf>
+struct is_buf<buf<Buf>> : std::true_type {};
+
+// True if the context saves to a cista::buf. It can be a context of the user,
+// without a t_.
+template <typename Ctx, typename = void>
+struct saves_to_buf : std::false_type {};
+
 template <typename Ctx>
-void write_zeros(Ctx& c, offset_t pos, std::size_t n) {
-  if (c.protected_ != nullptr) {
-    for (; n != 0U; --n, ++pos) {
-      if (!c.protected_->contains(pos)) {
-        c.write(pos, std::uint8_t{0U});
-      }
+struct saves_to_buf<Ctx, std::void_t<decltype(std::declval<Ctx&>().t_)>>
+    : is_buf<decay_t<decltype(std::declval<Ctx&>().t_)>> {};
+
+// Writes an array before its elements, which are changed later. There is one
+// for each array, as long as its elements are visited.
+template <typename Ctx, typename = void>
+struct array_writer {
+  CISTA_FORCE_INLINE offset_t write(Ctx& c, void const* ptr,
+                                    std::size_t const size,
+                                    std::size_t const alignment) {
+    return c.write(ptr, size, alignment);
+  }
+  CISTA_FORCE_INLINE void finish(Ctx&) {}
+};
+
+// A file copies a large array in parts, when they are changed.
+template <typename Ctx>
+struct array_writer<Ctx,
+                    std::enable_if_t<std::is_same_v<
+                        decay_t<decltype(std::declval<Ctx&>().t_)>, file>>> {
+  offset_t write(Ctx& c, void const* ptr, std::size_t const size,
+                 std::size_t const alignment) {
+    return c.t_.write(ptr, size, alignment, array_);
+  }
+  void finish(Ctx& c) { c.t_.finish(array_); }
+
+  file_array array_;
+};
+
+// Not inlined: hardly any type needs it.
+template <typename Ctx>
+CISTA_NEVER_INLINE void write_zeros_at_unprotected(Ctx& c, offset_t pos,
+                                                   std::size_t n) {
+  for (; n != 0U; --n, ++pos) {
+    if (!c.protected_->contains(pos)) {
+      c.write(pos, std::uint8_t{0U});
     }
+  }
+}
+
+// mode::ZERO_PADDING: bytes that carry no data are written as 0. Inlined: n is
+// nearly always a constant, so one or two stores are left.
+template <typename Ctx>
+CISTA_FORCE_INLINE void write_zeros(Ctx& c, offset_t pos, std::size_t n) {
+  if (c.protected_ != nullptr) {
+    write_zeros_at_unprotected(c, pos, n);
     return;
   }
+  auto const write = [&](auto const zeros) CISTA_LAMBDA_INLINE {
+    if constexpr (saves_to_buf<Ctx>::value) {
+      std::memcpy(c.t_.addr(pos), &zeros, sizeof(zeros));
+    } else {
+      c.write(pos, zeros);
+    }
+    pos += static_cast<offset_t>(sizeof(zeros));
+  };
+  if constexpr (saves_to_buf<Ctx>::value) {
+    // One check for all writes.
+    verify(c.t_.size() >= static_cast<std::size_t>(pos) + n,
+           "out of bounds write");
+  }
   for (; n >= sizeof(std::uint64_t); n -= sizeof(std::uint64_t)) {
-    c.write(pos, std::uint64_t{0U});
-    pos += static_cast<offset_t>(sizeof(std::uint64_t));
+    write(std::uint64_t{0U});
   }
   if ((n & 4U) != 0U) {
-    c.write(pos, std::uint32_t{0U});
-    pos += 4;
+    write(std::uint32_t{0U});
   }
   if ((n & 2U) != 0U) {
-    c.write(pos, std::uint16_t{0U});
-    pos += 2;
+    write(std::uint16_t{0U});
   }
   if ((n & 1U) != 0U) {
-    c.write(pos, std::uint8_t{0U});
+    write(std::uint8_t{0U});
   }
 }
 
@@ -778,12 +840,6 @@ struct saved_as_clean_copy<
     Mode, T, std::void_t<decltype(T::template saved_as_clean_copy<Mode>())>>
     : std::bool_constant<T::template saved_as_clean_copy<Mode>()> {};
 
-template <typename Target>
-struct is_buf : std::false_type {};
-
-template <typename Buf>
-struct is_buf<buf<Buf>> : std::true_type {};
-
 // Appends clean copies of the elements, in blocks. Returns where they start.
 template <typename Ctx, typename T>
 offset_t write_clean_copies(Ctx& c, T const* el, std::size_t const size) {
@@ -815,8 +871,9 @@ template <typename Ctx, typename T>
 void serialize_elements(Ctx& c, T const* el, std::size_t const size,
                         offset_t const pos) {
   if constexpr (!ser_verbatim_v<Ctx, T>) {
+    auto ahead = prefetcher<Ctx, T>{};
     for (auto i = std::size_t{0U}; i != size; ++i) {
-      prefetch_after(c, el, i, size);
+      ahead.before(el, i, size);
       serialize(c, el + i,
                 pos + static_cast<offset_t>(i * serialized_size<T>()));
     }
@@ -835,8 +892,9 @@ template <typename Ctx, typename T>
 void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t size,
                                  offset_t pos) {
 #if CISTA_HAS_REFLECTION
-  if constexpr (ser_only_reorders<Ctx, T>()) {
-    auto const n = convert_byte_order(c.t_.addr(pos), el, size);
+  if constexpr (ser_only_converts<Ctx, T>()) {
+    auto const n =
+        convert_elements<saved_byte_change_v<Ctx>>(c.t_.addr(pos), el, size);
     el += n;
     size -= n;
     pos += static_cast<offset_t>(n * serialized_size<T>());
@@ -845,8 +903,9 @@ void copy_and_serialize_elements(Ctx& c, T const* el, std::size_t size,
   if constexpr (std::is_arithmetic_v<T> && has_byte_order_v<T>) {
     write_converted(c, pos, el, size);
   } else {
+    auto ahead = prefetcher<Ctx, T>{};
     for (auto i = std::size_t{0U}; i != size; ++i) {
-      prefetch_after(c, el, i, size);
+      ahead.before(el, i, size);
       auto const to = pos + static_cast<offset_t>(i * serialized_size<T>());
       std::memcpy(c.t_.addr(to), static_cast<void const*>(el + i),
                   serialized_size<T>());
@@ -1003,13 +1062,19 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
   constexpr auto const copies_elements_later =
       detail::saves_to_memory_v<Ctx> && !detail::ser_verbatim_v<Ctx, T> &&
       !writes_clean_copies;
+  constexpr auto const changes_elements =
+      !detail::is_verbatim_integer_vector<Type, Ctx::MODE>::value &&
+      !detail::ser_verbatim_v<Ctx, T> && !writes_clean_copies;
   auto start = NULLPTR_OFFSET;
+  [[maybe_unused]] auto array = detail::array_writer<Ctx>{};
   if (!origin->empty()) {
     auto const* const el = static_cast<T const*>(origin->el_);
     if constexpr (writes_clean_copies) {
       start = detail::write_clean_copies(c, el, origin->used_size_);
     } else if constexpr (copies_elements_later) {
       start = c.t_.allocate(size, std::alignment_of_v<T>);
+    } else if constexpr (changes_elements) {
+      start = array.write(c, el, size, std::alignment_of_v<T>);
     } else {
       start = c.write(el, size, std::alignment_of_v<T>);
     }
@@ -1063,10 +1128,7 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
       detail::copy_and_serialize_elements(c, static_cast<T const*>(origin->el_),
                                           origin->used_size_, start);
     }
-  } else if constexpr (!detail::is_verbatim_integer_vector<Type,
-                                                           Ctx::MODE>::value &&
-                       !detail::ser_verbatim_v<Ctx, T> &&
-                       !writes_clean_copies) {
+  } else if constexpr (changes_elements) {
     if constexpr (std::is_arithmetic_v<T> && detail::has_byte_order_v<T>) {
       if (origin->el_ != nullptr) {
         detail::write_converted(c, start, static_cast<T const*>(origin->el_),
@@ -1076,6 +1138,7 @@ serialize(Ctx& c, basic_vector<T, Ptr, Indexed, TemplateSizeType> const* origin,
       detail::serialize_elements(c, static_cast<T const*>(origin->el_),
                                  origin->used_size_, start);
     }
+    array.finish(c);
   }
   return detail::overload_tag(origin);
 }
@@ -1099,17 +1162,17 @@ CISTA_FORCE_INLINE detail::cista_overload<generic_string<Ptr>> serialize(
   }
 
   auto const start =
-      (origin->h_.ptr_ == nullptr || origin->empty())
+      (origin->h_.ptr_ == nullptr || origin->h_.size_ == 0U)
           ? NULLPTR_OFFSET
           // Aligned for the character type: before, wide characters could
           // land on an odd offset and the buffer failed the alignment check
           // on load. (No change for char: alignment 1.)
-          : c.write(origin->data(), origin->size() * sizeof(CharT),
+          : c.write(origin->data(), origin->h_.size_ * sizeof(CharT),
                     std::alignment_of_v<CharT>);
   if constexpr (sizeof(CharT) > 1U &&
                 endian_conversion_necessary<Ctx::MODE>()) {
     if (start != NULLPTR_OFFSET) {
-      detail::write_converted(c, start, origin->data(), origin->size());
+      detail::write_converted(c, start, origin->data(), origin->h_.size_);
     }
   }
   auto const ptr_offset = convert_endian<Ctx::MODE>(
@@ -1259,15 +1322,21 @@ serialize(Ctx& c,
           offset_t const pos) {
   using Type = hash_storage<T, Ptr, GetKey, GetValue, Hash, Eq>;
 
-  auto const start =
-      origin->entries_ == nullptr
-          ? NULLPTR_OFFSET
-          : c.write(origin->entries_,
-                    static_cast<std::size_t>(
-                        origin->capacity_ * serialized_size<T>() +
-                        (origin->capacity_ + 1 + Type::WIDTH) *
-                            sizeof(typename Type::ctrl_t)),
-                    std::alignment_of_v<T>);
+  constexpr auto const changes_entries = !detail::ser_verbatim_v<Ctx, T> ||
+                                         detail::zero_padding_v<Ctx> ||
+                                         detail::holds_skipped_v<T>;
+  [[maybe_unused]] auto array = detail::array_writer<Ctx>{};
+  auto start = NULLPTR_OFFSET;
+  if (origin->entries_ != nullptr) {
+    auto const size = static_cast<std::size_t>(
+        origin->capacity_ * serialized_size<T>() +
+        (origin->capacity_ + 1 + Type::WIDTH) * sizeof(typename Type::ctrl_t));
+    if constexpr (changes_entries) {
+      start = array.write(c, origin->entries_, size, std::alignment_of_v<T>);
+    } else {
+      start = c.write(origin->entries_, size, std::alignment_of_v<T>);
+    }
+  }
   auto const ctrl_start =
       start == NULLPTR_OFFSET
           ? c.write(Type::empty_group(), 16U * sizeof(typename Type::ctrl_t),
@@ -1339,6 +1408,7 @@ serialize(Ctx& c,
                     start + static_cast<offset_t>(i * serialized_size<T>()));
         });
   }
+  array.finish(c);
   return detail::overload_tag(origin);
 }
 
@@ -1665,6 +1735,32 @@ void serialize_to_memory(Buf& b, T& value) {
 
 #endif
 
+// True if a file can take the place of a mapping of it to save a T: the
+// functions of Cista do not care, but the ones of a user could.
+template <typename TrackingContext, typename Target, typename T>
+constexpr bool can_save_to_file() {
+#if CISTA_HAS_REFLECTION && !defined(CISTA_NO_DIRECT_SAVE) && !defined(_WIN32)
+  if constexpr (std::is_same_v<Target, buf<mmap>>) {
+    return saved_by_cista_v<TrackingContext, T>;
+  }
+#endif
+  return false;
+}
+
+// Saves to the file if it has to be mapped again in any case. Otherwise the
+// pages can already be there, and then the mapping is faster.
+template <mode Mode, bool TrackPointers, typename T>
+void serialize_to_mapping(buf<mmap>& b, T& value) {
+#ifndef _WIN32
+  if (b.buf_.is_full()) {
+    b.buf_.append_to_file(
+        [&](file& f) { serialize_root<Mode, TrackPointers>(f, value); });
+    return;
+  }
+#endif
+  serialize_root<Mode, TrackPointers>(b, value);
+}
+
 }  // namespace detail
 
 template <mode const Mode = mode::NONE, typename Target, typename T>
@@ -1688,6 +1784,9 @@ void serialize(Target& t, T& value) {
 #if CISTA_HAS_REFLECTION
     detail::serialize_to_memory<Mode, track_pointers>(t.buf_, value);
 #endif
+  } else if constexpr (detail::can_save_to_file<tracking_context, Target,
+                                                decay_t<T>>()) {
+    detail::serialize_to_mapping<Mode, track_pointers>(t, value);
   } else {
     detail::serialize_root<Mode, track_pointers>(t, value);
   }
@@ -1847,12 +1946,6 @@ struct deserialization_context {
   std::vector<task> mutable tasks_;
 };
 
-namespace detail {
-// Its address identifies T. (Not const: linkers can merge equal constants.)
-template <typename T>
-inline char type_id_v{};
-}  // namespace detail
-
 template <mode Mode>
 struct deep_check_context : public deserialization_context<Mode> {
   using parent = deserialization_context<Mode>;
@@ -1861,7 +1954,7 @@ struct deep_check_context : public deserialization_context<Mode> {
 
   template <typename Key>
   bool add_checked(void const* v) const {
-    return checked_.emplace(&detail::type_id_v<Key>, v).second;
+    return visited_.template add<Key>(v);
   }
 
   template <typename T>
@@ -1871,7 +1964,8 @@ struct deep_check_context : public deserialization_context<Mode> {
 
   bool mutable is_following_ptrs_{false};
   std::vector<typename parent::task> mutable ptrs_;
-  std::set<std::pair<void const*, void const*>> mutable checked_;
+  detail::visited_objects mutable visited_{
+      this->from_, this->to_ == 0U ? 0U : this->buffer_size()};
 };
 
 namespace detail {
@@ -2229,6 +2323,95 @@ CISTA_FORCE_INLINE void convert_own_ptr(Ctx const& c, T* el, Object) {
   convert_endian_and_ptr(c, el);
 }
 
+// True if the bytes of n bools are all 0 or 1. Looks at 32 of them at a time,
+// and at the last 8 in one piece, even if some have had their turn.
+inline bool are_valid_bools(bool const* const first,
+                            std::size_t const n) noexcept {
+  auto const* const bytes = reinterpret_cast<std::uint8_t const*>(first);
+  if (n < 8U) {
+    for (auto i = std::size_t{0U}; i != n; ++i) {
+      if (bytes[i] > 1U) {
+        return false;
+      }
+    }
+    return true;
+  }
+  auto i = std::size_t{0U};
+  auto bits = std::uint64_t{0U};  // all bits that are set
+#if defined(__GNUC__)
+  using block = std::uint64_t __attribute__((vector_size(16)));
+  if (n >= 2U * sizeof(block)) {
+    auto x = block{};
+    auto y = block{};
+    for (; n - i >= 2U * sizeof(block); i += 2U * sizeof(block)) {
+      block next[2];
+      std::memcpy(next, bytes + i, sizeof(next));
+      x |= next[0];
+      y |= next[1];
+    }
+    x |= y;
+    bits = x[0] | x[1];
+  }
+#endif
+  auto next = std::uint64_t{0U};
+  for (; n - i > sizeof(next); i += sizeof(next)) {
+    std::memcpy(&next, bytes + i, sizeof(next));
+    bits |= next;
+  }
+  std::memcpy(&next, bytes + n - sizeof(next), sizeof(next));
+  return ((bits | next) & 0xFEFEFEFEFEFEFEFEULL) == 0U;
+}
+
+// True if loading has nothing to do for a bool but to check its value, and may
+// do this for many of them at once: there is no function of the user for it.
+template <typename Ctx>
+inline constexpr bool checks_bools_at_once_v =
+#if defined(CISTA_NO_CHECK_ELISION)
+    false;
+#else
+    is_mode_disabled(Ctx::MODE, mode::UNCHECKED) &&
+    !has_load_function<Ctx, bool>::value;
+#endif
+
+// What deserialize_children() passes to recurse(): loads one child of a Parent.
+// It has a name so that Cista's own recurse() can recognize it.
+template <typename Ctx, typename Parent>
+struct child_loader {
+  template <typename T>
+  CISTA_FORCE_INLINE void operator()(T* el) const {
+    if constexpr (has_user_load_hooks_v<Ctx, Parent> ||
+                  !des_verbatim_v<Ctx, T>) {
+      if constexpr (is_wide_v<Parent> && std::is_class_v<T>) {
+#if CISTA_HAS_REFLECTION
+        deserialize_child_out_of_line<Parent>(c_, el);
+#else
+        // Nothing depends on the parent: share the function.
+        deserialize_child_out_of_line<member_of_struct>(c_, el);
+#endif
+      } else {
+        deserialize_child<Parent>(c_, el);
+      }
+    }
+  }
+
+  // The same for n elements in a row.
+  CISTA_FORCE_INLINE void load_bools(bool const* const first,
+                                     std::size_t const n) const {
+    if constexpr (!des_children_checked_v<Ctx, Parent>) {
+      c_.check_ptr(first, n * sizeof(bool));
+    }
+    verify(are_valid_bools(first, n), "valid bool");
+  }
+
+  Ctx const& c_;
+};
+
+template <typename Fn, typename T>
+inline constexpr bool loads_bools_at_once_v = false;
+template <typename Ctx, typename Parent>
+inline constexpr bool loads_bools_at_once_v<child_loader<Ctx, Parent>, bool> =
+    checks_bools_at_once_v<Ctx>;
+
 // Deserializes the elements of an array inside of an object that has been
 // checked.
 template <typename Ctx, typename T>
@@ -2387,30 +2570,15 @@ CISTA_FORCE_INLINE void detail::deserialize_children(Ctx const& c, T* el) {
                        !detail::has_user_load_hooks_v<Ctx, Type>) {
     auto* const elements = ptr_cast(el->el_);
     auto const n = static_cast<std::size_t>(el->used_size_);
-    auto const n_done = detail::convert_byte_order(elements, elements, n);
+    auto const n_done =
+        detail::convert_elements<detail::byte_change::reverse_numbers>(
+            elements, elements, n);
     detail::deserialize_elements(c, elements + n_done, n - n_done);
 #endif
   } else {
     // With a user overload for Type, nobody has checked the children yet:
     // then even verbatim ones are visited, for their bounds check.
-    recurse(c, el, [&](auto* entry) CISTA_LAMBDA_INLINE {
-      if constexpr (detail::has_user_load_hooks_v<Ctx, Type> ||
-                    !detail::des_verbatim_v<
-                        Ctx, std::remove_pointer_t<decltype(entry)>>) {
-        using Entry = std::remove_pointer_t<decltype(entry)>;
-        if constexpr (detail::is_wide_v<Type> && std::is_class_v<Entry>) {
-#if CISTA_HAS_REFLECTION
-          detail::deserialize_child_out_of_line<Type>(c, entry);
-#else
-          // Nothing depends on the parent: share the function.
-          detail::deserialize_child_out_of_line<detail::member_of_struct>(
-              c, entry);
-#endif
-        } else {
-          detail::deserialize_child<Type>(c, entry);
-        }
-      }
-    });
+    recurse(c, el, detail::child_loader<Ctx, Type>{c});
   }
 #if CISTA_HAS_REFLECTION
   // Last: the conversion of a member could have changed another one.
@@ -2536,14 +2704,52 @@ CISTA_FORCE_INLINE
   return detail::overload_tag(el);
 }
 
+namespace detail {
+
+// True if loading a vector of T tells the processor which elements come next.
+//
+// Without reflection, every element is visited, although most of its members
+// need no work. GCC may arrange this loop so that it waits for each element.
+// Smaller ones share their cache lines, and for larger ones the processor sees
+// by itself what comes next. Not with raw pointers: then the elements are
+// changed, and this takes longer. The same is true for the code of Clang.
+template <typename T, typename Ptr>
+inline constexpr bool loads_elements_ahead_v =
+#if CISTA_HAS_REFLECTION || defined(CISTA_NO_PREFETCH) || \
+    !defined(__GNUC__) || defined(__clang__)
+    false;
+#else
+    sizeof(T) >= 64U && sizeof(T) <= 256U && !std::is_pointer_v<Ptr>;
+#endif
+
+template <typename T>
+CISTA_FORCE_INLINE void prefetch_behind(T const* const el) {
+#if defined(__GNUC__)
+  // Not a pointer: it can be behind the end of the buffer.
+  __builtin_prefetch(reinterpret_cast<void const*>(
+      reinterpret_cast<std::uintptr_t>(el) + 512U));
+#else
+  CISTA_UNUSED_PARAM(el)
+#endif
+}
+
+}  // namespace detail
+
 template <typename Ctx, typename T, template <typename> typename Ptr,
           bool Indexed, typename TemplateSizeType, typename Fn>
 CISTA_FORCE_INLINE
     detail::cista_overload<basic_vector<T, Ptr, Indexed, TemplateSizeType>>
     recurse(Ctx&, basic_vector<T, Ptr, Indexed, TemplateSizeType>* el,
             Fn&& fn) {
-  for (auto& m : *el) {  // NOLINT(clang-analyzer-core.NullDereference)
-    fn(&m);
+  if constexpr (detail::loads_bools_at_once_v<std::decay_t<Fn>, T>) {
+    fn.load_bools(ptr_cast(el->el_), static_cast<std::size_t>(el->used_size_));
+  } else {
+    for (auto& m : *el) {  // NOLINT(clang-analyzer-core.NullDereference)
+      if constexpr (detail::loads_elements_ahead_v<T, Ptr<T>>) {
+        detail::prefetch_behind(&m);
+      }
+      fn(&m);
+    }
   }
   return detail::overload_tag(el);
 }
@@ -3031,12 +3237,18 @@ CISTA_FORCE_INLINE bool are_children_as_predicted(
     }
     return true;
   } else if constexpr (is_vector_v<T>) {
-    for (auto& x : *el) {
-      if (!is_as_predicted(c, &x)) {
-        return false;
+    if constexpr (loads_bools_at_once_v<child_loader<Ctx, T>,
+                                        typename T::value_type>) {
+      return are_valid_bools(ptr_cast(el->el_),
+                             static_cast<std::size_t>(el->used_size_));
+    } else {
+      for (auto& x : *el) {
+        if (!is_as_predicted(c, &x)) {
+          return false;
+        }
       }
+      return true;
     }
-    return true;
   } else {
     auto r = true;
     recurse(c, el, [&](auto* child) CISTA_LAMBDA_INLINE {
@@ -3135,15 +3347,30 @@ bool is_root_as_predicted(std::uint8_t const* from, std::uint8_t const* to,
 template <typename Ctx, typename T>
 void deserialize_all(Ctx const& c, T* el) {
   deserialize(c, el);
+  // Most data has no tasks: with this check, the compiler leaves run_tasks()
+  // out of the functions that load.
   if constexpr (is_mode_disabled(Ctx::MODE, mode::UNCHECKED)) {
-    run_tasks(c, c.tasks_);
+    if (!c.tasks_.empty()) {
+      run_tasks(c, c.tasks_);
+    }
   }
   if constexpr (is_mode_enabled(Ctx::MODE,
                                 mode::DEEP_CHECK | mode::_PHASE_II)) {
     c.is_following_ptrs_ = true;
     c.unclaimed_ = c.buffer_size();
-    run_tasks(c, c.ptrs_);
+    if (!c.ptrs_.empty()) {
+      run_tasks(c, c.ptrs_);
+    }
   }
+}
+
+// The second pass. Most buffers do not need it: it must not slow down the first
+// one.
+template <typename Ctx, typename T>
+CISTA_NEVER_INLINE void deserialize_again(std::uint8_t const* from,
+                                          std::uint8_t const* to, T* el) {
+  auto const c = Ctx{from, to};
+  deserialize_all(c, el);
 }
 
 }  // namespace detail
@@ -3175,8 +3402,7 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
       detail::ordered_context<Mode> c{from, to, el};
       detail::deserialize_all(c, el);
       if (c.is_modified_ && !c.is_in_order()) {
-        deep_context c1{from, to};
-        detail::deserialize_all(c1, el);
+        detail::deserialize_again<deep_context>(from, to, el);
       }
     } else {
       deserialization_context<Mode> c{from, to};
@@ -3186,8 +3412,7 @@ T* deserialize(std::uint8_t* from, std::uint8_t* to = nullptr) {
                      is_mode_disabled(Mode, mode::UNCHECKED)) &&
                     detail::needs_second_pass_v<deep_context, decay_t<T>>) {
         if (is_mode_enabled(Mode, mode::DEEP_CHECK) || c.is_modified_) {
-          deep_context c1{from, to};
-          detail::deserialize_all(c1, el);
+          detail::deserialize_again<deep_context>(from, to, el);
         }
       }
     }

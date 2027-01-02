@@ -11,10 +11,12 @@
 #include <type_traits>
 #include <vector>
 
+#include "cista/aligned_alloc.h"
 #include "cista/allocator.h"
 #include "cista/construct.h"
 #include "cista/containers/ptr.h"
 #include "cista/exception.h"
+#include "cista/huge_pages.h"
 #include "cista/is_iterable.h"
 #include "cista/next_power_of_2.h"
 #include "cista/strong.h"
@@ -123,7 +125,7 @@ struct basic_vector {
       el.~T();
     }
 
-    std::free(el_);  // NOLINT
+    detail::free_for<T>(el_);
     reset();
   }
 
@@ -428,10 +430,12 @@ struct basic_vector {
     }
     auto num_bytes = static_cast<std::size_t>(next_size) * sizeof(T);
     auto mem = std::unique_ptr<void, void (*)(void*)>{
-        std::malloc(num_bytes), [](void* p) { std::free(p); }};  // NOLINT
+        detail::allocate_for<T>(num_bytes),
+        [](void* p) { detail::free_for<T>(p); }};
     if (mem == nullptr) {
       throw_exception(std::bad_alloc());
     }
+    use_huge_pages(mem.get(), num_bytes);
     auto const mem_buf = static_cast<T*>(mem.get());
     construct(mem_buf + used_size_);
 
@@ -457,7 +461,7 @@ struct basic_vector {
     auto free_me = el_;
     el_ = static_cast<T*>(mem.release());
     if (self_allocated_) {
-      std::free(free_me);  // NOLINT
+      detail::free_for<T>(free_me);
     }
 
     self_allocated_ = true;
@@ -465,15 +469,13 @@ struct basic_vector {
   }
 
   T* erase(T* pos) {
-    auto const r = pos;
-    T* last = end() - 1;
-    while (pos < last) {
-      std::swap(*pos, *(pos + 1));
-      pos = pos + 1;
+    T* const last = end() - 1;
+    if (pos < last) {
+      std::move(pos + 1, end(), pos);
     }
-    pos->~T();
+    last->~T();
     --used_size_;
-    return r;
+    return pos;
   }
 
   T* erase(T* first, T* last) {

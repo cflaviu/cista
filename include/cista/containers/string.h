@@ -8,7 +8,9 @@
 #include <string>
 #include <string_view>
 
+#include "cista/bit_counting.h"
 #include "cista/containers/ptr.h"
+#include "cista/endian/detection.h"
 #include "cista/exception.h"
 #include "cista/type_traits.h"
 
@@ -217,6 +219,12 @@ struct generic_string {
 
   friend bool operator==(generic_string const& a,
                          generic_string const& b) noexcept {
+    // The same bytes are the same text. If they differ, the text can still be
+    // the same: what is behind its end does not count.
+    if (a.is_short() && b.is_short() &&
+        std::memcmp(&a.s_, &b.s_, sizeof(stack)) == 0) {
+      return true;
+    }
     return a.view() == b.view();
   }
 
@@ -366,10 +374,7 @@ struct generic_string {
 
   msize_t size() const noexcept {
     if (is_short()) {
-      auto const pos =
-          std::char_traits<CharT>::find(s_.s_, short_length_limit, CharT(0));
-      return (pos != nullptr) ? static_cast<msize_t>(pos - s_.s_)
-                              : short_length_limit;
+      return short_size();
     }
     return h_.size_;
   }
@@ -461,6 +466,33 @@ struct generic_string {
     };
     CharT s_[short_length_limit]{0};
   };
+
+  msize_t short_size() const noexcept {
+#if defined(CISTA_LITTLE_ENDIAN)
+    if constexpr (sizeof(CharT) == 1U) {
+      // Look for the first 0 in eight bytes at a time. (is_short_ is not 0.)
+      std::uint64_t words[2U];
+      static_assert(sizeof(words) == sizeof(stack));
+      std::memcpy(words, &s_, sizeof(words));
+      // The highest bit of every byte that is 0. Behind the first one, there
+      // can be too many of these bits.
+      auto const zeros = [](std::uint64_t const w) {
+        return (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+      };
+      if (auto const z = zeros(words[0U]); z != 0U) {
+        return trailing_zeros(z) / 8U - 1U;
+      }
+      auto const z = zeros(words[1U]);
+      return z != 0U ? trailing_zeros(z) / 8U + 7U : short_length_limit;
+    } else
+#endif
+    {
+      auto const pos =
+          std::char_traits<CharT>::find(s_.s_, short_length_limit, CharT(0));
+      return (pos != nullptr) ? static_cast<msize_t>(pos - s_.s_)
+                              : short_length_limit;
+    }
+  }
 
   union {
     heap h_{};

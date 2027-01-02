@@ -1,9 +1,11 @@
 // If the target is a buffer, non-owning pointers are resolved after everything
-// else has been saved. For other targets, this happens at once if possible.
-// Both have to find the same objects.
+// else has been saved. In a file, this is the case for the first ones. For
+// other targets, it happens at once if possible. All have to find the same
+// objects.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <algorithm>
 #include <memory>
 #include <random>
@@ -79,6 +81,26 @@ struct items {
   vector<ptr> fifth_;
 };
 
+// The content of a file after saving x to it. If it can also be read, pointers
+// wait until the end. Otherwise it would be slow to change what has been
+// written.
+template <mode Mode, typename T>
+cista::buffer saved_to_file(T const& x, char const* const open_mode) {
+  constexpr auto const kName = "pointer_table_test.bin";
+  {
+    auto f = cista::file{kName, open_mode};
+    cista::serialize<Mode>(f, x);
+  }
+  auto content = cista::file{kName, "r"}.content();
+  std::remove(kName);
+  return content;
+}
+
+template <typename A, typename B>
+bool is_equal(A const& a, B const& b) {
+  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+
 template <mode Mode, typename T>
 void check_same_bytes(T const& x) {
   constexpr auto const kMode = Mode | mode::ZERO_PADDING;
@@ -88,6 +110,12 @@ void check_same_bytes(T const& x) {
   cista::serialize<kMode>(at_once, x);
   CHECK(at_the_end.buf_ == at_once.buf_);
   CHECK(cista::serialize<kMode>(x) == at_once.buf_);
+  CHECK(is_equal(saved_to_file<kMode>(x, "w+"), at_once.buf_));
+#ifndef _WIN32  // where every file can be read
+  if constexpr (!cista::is_mode_enabled(Mode, mode::WITH_INTEGRITY)) {
+    CHECK(is_equal(saved_to_file<kMode>(x, "w"), at_once.buf_));
+  }
+#endif
 }
 
 // Pointers to all kinds of items, in every order.
@@ -171,27 +199,35 @@ struct node {
   typename Containers::template ptr<node> a_, b_;
 };
 
+template <typename Containers>
+using nodes = typename Containers::template vector<
+    typename Containers::template unique_ptr<node<Containers>>>;
+
+template <typename Containers>
+nodes<Containers> make_nodes(unsigned const n) {
+  auto x = nodes<Containers>{};
+  for (auto i = 0U; i != n; ++i) {
+    x.emplace_back(typename nodes<Containers>::value_type{
+        new node<Containers>{i, nullptr, nullptr}, true});
+  }
+  for (auto i = 0U; i != n; ++i) {
+    x[i]->a_ = x[(i * 7U + 3U) % n].get();
+    x[i]->b_ = x[n - 1U - i].get();
+  }
+  return x;
+}
+
 // The first blocks of the lists have 32, 256, 2,048 and 16,384 elements.
 template <typename Containers, mode Mode>
 void check_many_nodes() {
-  using node_t = node<Containers>;
-  using unique_ptr = typename Containers::template unique_ptr<node_t>;
-
   for (auto const n : {1U, 15U, 16U, 17U, 32U, 33U, 144U, 289U, 20'000U}) {
     CAPTURE(n);
-    auto x = typename Containers::template vector<unique_ptr>{};
-    for (auto i = 0U; i != n; ++i) {
-      x.emplace_back(unique_ptr{new node_t{i, nullptr, nullptr}, true});
-    }
-    for (auto i = 0U; i != n; ++i) {
-      x[i]->a_ = x[(i * 7U + 3U) % n].get();
-      x[i]->b_ = x[n - 1U - i].get();
-    }
+    auto const x = make_nodes<Containers>(n);
 
     check_same_bytes<Mode>(x);
 
     auto buf = cista::serialize<Mode>(x);
-    auto const& y = *cista::deserialize<decltype(x), Mode>(buf);
+    auto const& y = *cista::deserialize<nodes<Containers>, Mode>(buf);
     REQUIRE(y.size() == n);
     auto n_wrong = 0U;
     for (auto i = 0U; i != n; ++i) {
@@ -359,6 +395,77 @@ TEST_CASE("pointers: many objects") {
   SUBCASE("big endian") {
     check_many_nodes<in_offset, mode::SERIALIZE_BIG_ENDIAN>();
   }
+}
+
+// 8 MB, twice as much as the cache of a file has.
+TEST_CASE("pointers: in a large file") {
+  auto const x = make_nodes<in_offset>(250'000U);
+  auto const buf = cista::serialize(x);
+  CHECK(is_equal(saved_to_file<mode::NONE>(x, "w+"), buf));
+#ifndef _WIN32
+  CHECK(is_equal(saved_to_file<mode::NONE>(x, "w"), buf));
+#endif
+}
+
+// They need memory. So only the first 2^20 wait in a file.
+TEST_CASE("pointers: many in a file") {
+  constexpr auto const kMax = std::size_t{1U} << 20U;
+
+  struct many_pointers {
+    cista::offset::unique_ptr<item> first_;
+    cista::offset::vector<cista::offset::ptr<item>> ptrs_;
+    cista::offset::unique_ptr<item> last_;
+  };
+
+  auto x = many_pointers{};
+  x.first_ = cista::offset::make_unique<item>(item{1U});
+  x.last_ = cista::offset::make_unique<item>(item{2U});
+  for (auto const n : {kMax - 1U, kMax, kMax + 1U, kMax + 1'000U}) {
+    CAPTURE(n);
+    while (x.ptrs_.size() != n) {
+      x.ptrs_.emplace_back(x.ptrs_.size() % 3U == 0U ? x.last_.get()
+                                                     : x.first_.get());
+    }
+    CHECK(is_equal(saved_to_file<mode::NONE>(x, "w+"), cista::serialize(x)));
+  }
+}
+
+TEST_CASE("pointers: how many wait in a file") {
+  constexpr auto const kName = "pointer_table_test_wait.bin";
+
+  auto const n_waiting = [&](char const* const open_mode, bool const is_cached,
+                             std::size_t const n) {
+    auto const x = item{1U};
+    auto f = cista::file{kName, open_mode};
+    if (is_cached) {
+      f.start_caching();
+    }
+    auto result = std::size_t{0U};
+    {
+      auto c = cista::serialization_context<cista::file, mode::NONE>{f};
+      c.add_object(&x, c.write(&x, sizeof(x)));
+      auto const pos = c.write(&x, sizeof(x));
+      for (auto i = std::size_t{0U}; i != n; ++i) {
+        c.resolve_pointer(&x, pos);
+      }
+      result = c.pending_.size();
+      c.resolve_pending_pointers();
+    }
+    f.flush();
+    return result;
+  };
+
+#ifdef _WIN32
+  CHECK(n_waiting("w+", true, 100U) == 0U);
+#else
+  constexpr auto const kMax = std::size_t{1U} << 20U;
+  CHECK(n_waiting("w+", true, 100U) == 100U);
+  CHECK(n_waiting("w+", true, kMax) == kMax);
+  CHECK(n_waiting("w+", true, kMax + 100U) == kMax);
+  CHECK(n_waiting("w", true, 100U) == 0U);
+#endif
+  CHECK(n_waiting("w+", false, 100U) == 0U);
+  CHECK(std::remove(kName) == 0);
 }
 
 TEST_CASE("pointers: functions of the user") {

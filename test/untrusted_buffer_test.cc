@@ -305,6 +305,81 @@ TEST_CASE("untrusted: bool is neither 0 nor 1") {
   }
 }
 
+// Wherever it is: at the start, in the middle, or in the last few elements.
+TEST_CASE("untrusted: every bool of a vector and of an array is checked") {
+  struct with_array {
+    data::array<bool, 37U> x_{};
+    std::uint8_t last_{200U};  // not a bool
+  };
+  auto const check = [](auto& x, auto&& get_bools, std::size_t const size) {
+    using T = cista::decay_t<decltype(x)>;
+    auto const buf = serialize_valid(x);
+    for (auto i = std::size_t{0U}; i != size; ++i) {
+      CAPTURE(size);
+      CAPTURE(i);
+      for (auto const value :
+           {2, 3, 4, 8, 0x10, 0x20, 0x40, 0x7F, 0x80, 0x81, 0xFE, 0xFF}) {
+        auto invalid = buf;
+        std::memset(get_bools(root<T>(invalid)) + i, value, 1U);
+        check_rejected<T>(invalid);
+      }
+    }
+  };
+
+  // Loading looks at 32 and at 8 of them at a time.
+  for (auto const size : {1U, 2U, 7U, 8U, 9U, 15U, 16U, 17U, 31U, 32U, 33U, 39U,
+                          40U, 41U, 63U, 64U, 65U, 103U}) {
+    auto v = data::vector<bool>{};
+    for (auto i = 0U; i != size; ++i) {
+      v.push_back(i % 3U == 0U);
+    }
+    check(v, [](auto* x) { return x->data(); }, size);
+  }
+  auto a = with_array{};
+  a.x_[5U] = a.x_[36U] = true;
+  check(a, [](auto* x) { return x->x_.data(); }, a.x_.size());
+}
+
+TEST_CASE("untrusted: only the bools of a vector are checked") {
+  struct serialize_me {
+    data::vector<std::uint8_t> before_;
+    data::vector<bool> bools_;
+    data::vector<std::uint8_t> behind_;
+  };
+  for (auto size = 0U; size != 70U; ++size) {
+    CAPTURE(size);
+    for (auto const value : {false, true}) {
+      auto x = serialize_me{};
+      for (auto i = 0U; i != 32U; ++i) {
+        x.before_.push_back(0xFFU);
+        x.behind_.push_back(0xFFU);
+      }
+      for (auto i = 0U; i != size; ++i) {
+        x.bools_.push_back(value);
+      }
+      auto buf = serialize_valid(x);
+      auto const* l = cista::deserialize<serialize_me>(buf);
+      REQUIRE(l->bools_.size() == size);
+      for (auto const b : l->bools_) {
+        CHECK(b == value);
+      }
+    }
+  }
+}
+
+TEST_CASE("untrusted: UNCHECKED accepts every bool of a vector") {
+  for (auto const size : {1U, 8U, 50U}) {
+    auto v = data::vector<bool>{};
+    for (auto i = 0U; i != size; ++i) {
+      v.push_back(true);
+    }
+    auto buf = serialize_valid(v);
+    std::memset(root<data::vector<bool>>(buf)->data() + size - 1U, 200, 1U);
+    CHECK_NOTHROW(
+        (cista::deserialize<data::vector<bool>, cista::mode::UNCHECKED>(buf)));
+  }
+}
+
 // Raw pointers are stored as offsets, deserialize replaces them. Here, the
 // vector of pointers b_ refers to the size of the vector a_, which was checked
 // before: replacing the "pointer" writes an address into the size.

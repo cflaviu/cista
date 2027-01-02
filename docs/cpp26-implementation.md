@@ -147,6 +147,7 @@ C++17 implementation (section 9.1).
 | `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`, `CISTA_NO_BLOCK_ORDER`, `CISTA_NO_BYTE_PERMUTATION` | turn off one technique of section 10.4 |
 | `CISTA_ENGINE_CONSERVATIVE` | turns off all eight; the output does not change |
 | `CISTA_NO_HUGE_PAGES` | never ask Linux for pages of 2 MB, in any build (section 10.5) |
+| `CISTA_NO_VISITED_BITS` | `DEEP_CHECK` remembers all visited objects in a `std::set`, in any build (section 10.3) |
 
 **CUDA.** If `__CUDACC__` is defined, reflection is never used, whatever the flags.
 
@@ -462,9 +463,21 @@ classes do not inherit the hook.
 - **Wide strings:** the characters of `u16string` and `u32string` are aligned in the
   buffer. This changes only buffers in which they landed on a misaligned offset, and
   those failed the alignment check on load.
+- **`cista::mmap`:** the destructor no longer waits until the content is on the disk, which
+  took most of the time to save. Every program still sees the complete file at once, and
+  the system writes it to the disk some time later, as with `cista::file`. But after a power
+  failure or a crash of the system, the file can be incomplete. Call `sync()` before the
+  mapping is destroyed if this matters. For `cista::mmap_vec`, this is `v.mmap_.sync()`.
+  `cista::write()` has no mapping to call it for: map the file again with
+  `protection::MODIFY`, and call `sync()` for that.
 - **`rtree`:** entries that are not in use are written like empty ones, with their
   coordinates, and freed nodes are cleared, so that deleted data does not reach a
   buffer. This does not include `mm_rtree` (section 13).
+- **Hash maps and sets:** a copy may be saved with other bytes than before, but never with
+  more. Its entries are in the same slots as those of the original, if nothing is gained by
+  inserting them again (section 10.5). Free slots are copied, too, with what deleted entries
+  have left there. `ZERO_PADDING` clears them when saving. A table of 4 MB or more with many
+  deleted entries does not grow any more, so it is saved with fewer bytes.
 - **`SERIALIZE_BIG_ENDIAN`** converts floating-point numbers, enums and the number of bits
   in a `bitvec`, too. Before, they kept the byte order of the machine. Big-endian
   buffers with such values that an older version wrote have to be written again: the
@@ -473,10 +486,12 @@ classes do not inherit the hook.
 **Files and memory:**
 
 - **Saving to a `cista::file`** keeps up to 4 MB of the output in memory until
-  `serialize()` returns (section 10.5). So `serialize()` may only notice at its end that
-  the disk is full. It throws the same exceptions as before.
-- **Memory blocks of 4 MB or more** ask Linux for pages of 2 MB (section 10.5). They can
-  take up to 2 MB more memory than they need. `CISTA_NO_HUGE_PAGES` turns this off.
+  `serialize()` returns, and writes large arrays after their elements (section 10.5). So
+  `serialize()` may only notice at its end that the disk is full. It throws the same
+  exceptions as before.
+- **Memory blocks of 4 MB or more**, also those of vectors and hash tables, ask Linux for
+  pages of 2 MB (section 10.5). They can take up to 2 MB more memory than they need.
+  `CISTA_NO_HUGE_PAGES` turns this off.
 
 **Stricter loading** (not with `UNCHECKED` or `CAST`):
 
@@ -508,6 +523,8 @@ is now the one for a wrong owner, such as "vec self-allocated", not "valid bool"
 vector. A `strong` raw pointer is converted when loading. `free_self_allocated` frees the
 value of a `strong`. `cstring` and `std::pair` work with `WITH_VERSION`.
 `cista::type_hash_map_t` names the map that `type_hash` overloads take.
+`reserve(n)` of a hash map or set makes space for `n` entries in total, which makes it
+faster to fill. The table gets the capacity that it would also have after growing.
 
 ### 8.2 In reflection builds only
 
@@ -751,8 +768,20 @@ To visit each object once, `DEEP_CHECK` remembers pairs of an address and a type
 build, the type is identified by the address of a variable (`type_id_v<T>`), not by its
 type hash, which is cheaper and cannot collide.
 
+The first objects go to a `std::set`, which needs no memory for a buffer without such
+pointers. If there are many objects of a type, each address where one can be gets a bit
+(`engine/visited_objects.h`). The memory for these bits has to be cleared, so they are only
+used once the set has cost as much time as that. A hash table would be simpler, but whoever
+makes a buffer could choose addresses that collide. Addresses outside of the buffer, which
+are possible with `UNCHECKED`, always go to the set. This works in every build.
+`CISTA_NO_VISITED_BITS` turns the bits off.
+
+The second pass is a function of its own (`deserialize_again`): most buffers do not need it,
+and its state must not take registers from the first pass.
+
 **Bitwise equality.** `cista::equal_to` uses one `memcmp` for types without padding
-whose leaves are all integers or enums without a user `operator==`.
+whose leaves are all integers or enums without a user `operator==`. A vector or an array of
+such a type is compared with one `memcmp`, too. For integers, this works in every build.
 
 **One walk.** Pointer elision, the second pass and most of section 10.4 depend on what
 there is among all the types below the root. One walk through the type graph for saving
@@ -760,8 +789,8 @@ and one for loading collect these facts (`graph_facts`), because a walk costs mo
 time than the questions.
 
 **Switches.** `CISTA_NO_VERBATIM` turns off both verbatim analyses,
-`CISTA_NO_CHECK_ELISION` check elision, and `CISTA_NO_PTR_ELISION` pointer elision
-and the removal of the second pass. Bitwise equality has no switch.
+`CISTA_NO_CHECK_ELISION` check elision and the checks of many bools at once (section 10.5),
+and `CISTA_NO_PTR_ELISION` pointer elision and the removal of the second pass. Bitwise equality has no switch.
 
 **What each analysis contributes.** Instructions per operation at `-O2`, measured with
 these switches on 2026-12-31. The techniques of section 10.4 were on. The bytes are the
@@ -808,10 +837,32 @@ capacity goes, and sets the new size once.
   the standard library in use. If that fails, and in the debug modes of libstdc++,
   everything is written as in the other builds.
 
+**Mapped files.** In a new mapping, the system has to prepare each page at its first use, and
+a mapping that grows has to be made again. If a `cista::buf<cista::mmap>` has no unused space,
+the engine therefore writes to the file, as for a `cista::file` (section 10.5), and maps it
+once at the end. Both show the same bytes, because the system keeps them only once. If the
+disk is full, `serialize()` throws, and the file has the same content as before. Writing to
+the mapping would end the program with a signal. If there is unused space, from `reserve()`
+or from saving before, its pages may already be there, so the engine writes to the mapping.
+For a new file, it is faster not to call `reserve()`. There is no such way on Windows.
+
 **Loading scattered blocks ahead** (`engine/prefetch.h`). After sorting, for example, the
 blocks that the elements of a vector own are anywhere in memory, and the processor cannot
 know which one is next. So the blocks of the next 16 elements are loaded together. This
 would only cost time for blocks in order, so two samples per 16 elements decide.
+
+If the elements in such a block own blocks, too (a vector of structs with a vector of
+strings each), the engine also looks into the block of the element that comes 6 elements
+later, and loads what its first 16 elements own. Here, one sample per 64 elements decides.
+It asks for more: the inner blocks must also be far from the vector that they belong to.
+If they are close to it, another loop over a few elements takes longer than it saves. A
+`unique_ptr` has only one element, so this does not apply to it. Nothing is read that
+`serialize()` does not read anyway: no skipped members, and no containers that a function of
+yours saves.
+
+`CISTA_NO_PREFETCH` also turns off something that is only for builds without reflection and
+with GCC: loading a vector of structs of 64 to 256 bytes tells the processor about the element
+that comes 512 bytes later. Otherwise, the code of GCC can wait for each of them.
 
 **Predicting where the blocks are** (`engine/predict.h`). `serialize()` writes the memory
 blocks one after the other, in the order in which `deserialize()` visits them. So the
@@ -831,9 +882,11 @@ yours, which could look at objects that have not been converted yet.
 
 **Converting whole structs** (`engine/byte_order.h`). With `SERIALIZE_BIG_ENDIAN`, a struct
 of numbers has the same bytes in another order, and this order is known at compile time.
-So one instruction converts 32 bytes, whatever members they belong to. This needs an
-x86-64 processor with AVX2. The program checks that at run time, so the build needs no
-flags.
+So one instruction converts 32 bytes, whatever members they belong to. The same
+instruction can write zeros, so it also clears the padding for `ZERO_PADDING`, alone or
+together with the other byte order. Then saving a vector of padded structs takes as long as
+copying it. This needs an x86-64 processor with AVX2. The program checks that at run time,
+so the build needs no flags.
 
 **Switches.** `CISTA_NO_DIRECT_SAVE`, `CISTA_NO_PREFETCH`, `CISTA_NO_PREDICTION`,
 `CISTA_NO_BLOCK_ORDER` and `CISTA_NO_BYTE_PERMUTATION` turn off one technique each, in the
@@ -888,25 +941,82 @@ reach the buffer. With integers as entries, and without `SERIALIZE_BIG_ENDIAN` o
 are cleared. In the other cases, it writes all nodes as they are, and each node then
 writes what differs, with cleared entries in blocks.
 
-**Files.** `serialize()` writes an object first and sets the offsets in it later. In a
-`FILE`, each step back costs several system calls. So `serialize()` works on blocks of
-64 kB in memory: the 64 that were used last, 4 MB at most, however large the file is.
-Large arrays go directly to the file. This needs a regular file that is not open in append
-mode, and there is no such cache on Windows.
+**Files** (`targets/file.h`). `serialize()` writes an object first and sets the offsets in it
+later. In a `FILE`, each step back costs several system calls. So `serialize()` works on
+blocks of 256 kB in memory, the ones that were used last. At first, there are 4 of them
+(1 MB). If a block has to be read from the file again, 4 are not enough, and their number
+doubles, up to 16 (4 MB), however large the file is. This needs a regular file that is not
+open in append mode, and there is no such cache on Windows.
+
+- Arrays of 128 kB or more that are complete, such as numbers, go directly to the file.
+- If the elements of such an array have offsets that are set later, the array is not written
+  at first. When the first offset in a block is set, this block is copied from the object.
+  Otherwise, it would have to be written, read and written again. What is left of the array
+  is written after its last element. So the object must not change while it is saved, not
+  even by a function of yours.
+- Both `memcpy()` and the system need 3 to 8 times as long if the target is 1 to 31 bytes
+  ahead of the source modulo 4096. In a file this is common: the array of a vector starts at
+  byte 24, and in memory 16 bytes behind the start of a page. The data of a block start where
+  this cannot happen, and an array that is written directly goes through a buffer of 128 kB in
+  this case.
 
 **Large blocks.** They are copied in parts of 1 MB. For more than some MB, `memcpy()` of
 glibc bypasses the caches. This can take three times as long if the target is less than
 700 bytes ahead of the source modulo 4096, and here it usually is. From 4 MB on, a
-`cista::buf` and a `cista::buffer` ask Linux for pages of 2 MB (`huge_pages.h`): with pages
-of 4 kB, the page faults of new memory take longer than writing the data.
+`cista::buf`, a `cista::buffer`, vectors and hash tables ask Linux for pages of 2 MB
+(`huge_pages.h`): with pages of 4 kB, the page faults of new memory take longer than writing
+the data. A vector that grows to 20 million numbers takes 43 instead of 203 ms.
 
 **Hash tables.** Saving and loading read eight control bytes at a time
 (`engine/ctrl_bytes.h`).
+
+- **A copy** takes over every entry in its slot, without hashing it. Plain entries are
+  copied as one block. There are two exceptions, where the entries are inserted one by one:
+  if there are deleted slots or the table is larger than a new one, because all slots are
+  saved, and if the table has been loaded. Pointers are hashed by their address, so a loaded
+  table does not find them any more, but its copy does.
+- **Deleted slots** cannot always be used for other entries. If a table has no free slots
+  left, it doubles its size. From 4 MB on, if at most 5 of 8 slots are in use, it makes the
+  deleted ones free instead, and moves entries to where they would be in a new table. This
+  needs no other memory. Smaller tables still grow: they fit into the cache of the CPU, and
+  there, a table with more free slots is faster. To save such a table with as few bytes as
+  possible, save a copy of it.
+
+**Strings.** A short string does not store its size: `size()` looks for the first 0, in two
+steps of eight bytes (little endian, characters of one byte). `==` of two short strings first
+compares their 16 bytes. If these are different, it compares the texts, because the bytes
+behind the end can be anything. `cista::equal_to`, which the hash tables use, compares strings
+of the same one-byte characters with `memcmp`.
+
+**Bits.** `bitset::for_each_set_bit` goes from one set bit to the next, like `bitvec` does.
+Without `-mpopcnt`, GCC calls a function of its library to count bits, so `popcount` does it
+with a few shifts and additions there.
+
+**Vectors of bools.** When loading, every `bool` has to be 0 or 1. For a `vector<bool>`, this is
+checked with 32 elements at a time. If a function of yours loads a `bool` or visits the elements,
+each one is loaded by itself.
+
+**Vectors.** `erase(pos)` moves the elements behind `pos` by one, as `std::vector` does, instead
+of swapping each with the next one. For types that can be copied as bytes, this is one
+`memmove`.
 
 **Non-owning pointers** (`engine/pointer_table.h`). In a buffer, they are resolved after
 everything else has been saved. Then the number of objects is known, so the table that
 finds them gets its final size at once. And the next pointers are known, so their places
 in the table are loaded into the cache ahead.
+
+In a file, this holds for the first 2^20 pointers. They need 16 MB of memory; without a
+limit, a graph with many pointers could need more memory than its file is large. All
+further pointers are looked up at once if their object has already been saved. This is also
+how it works for a file that is open for writing only and for targets of yours, because
+there it can take long to change bytes that were written before.
+
+**Pointers into indexed vectors** (`engine/range_table.h`) cannot wait: if an element is saved
+a second time later, the first copy counts. The elements are not saved one by one, so the
+pointer is found by the memory of its vector. As long as the vectors come in ascending order of
+their addresses, they are in one sorted array. All others are collected in small sorted arrays,
+which are merged from time to time. Searching an array needs far fewer cache lines than the
+`std::map` that was used before, and no branch depends on the addresses.
 
 `CISTA_COLD` keeps the functions that only throw out of line. The functions that save and
 load a single value are forced inline (`CISTA_FORCE_INLINE`), as in Cista++ `master`;
@@ -914,6 +1024,13 @@ load a single value are forced inline (`CISTA_FORCE_INLINE`), as in Cista++ `mas
 of member has one ordinary function instead: forced inlining would make them 2 to 4
 times as slow to compile. `buf::write` only appends without zero-filling from 256 bytes
 on, because the call costs more than it saves for less.
+
+The code for rare cases must not get into these functions: then the compiler has to keep in
+memory what it could keep in registers, which makes the usual case up to 26% slower at
+`-O3`. What is inlined depends on the size of all functions involved, so changes in a
+container can have this effect, too. Therefore, inserting into the table for pointers that
+do not wait is out of line, and the tasks of deeply nested data are only started if there
+are any.
 
 ## 11. Performance
 
@@ -983,8 +1100,8 @@ Per workload: the time of the baseline, and the speedup.
   `msg-version-integrity`, `hash-map` and `hash-map-strings`.
 - In C++17, `rtree-file` is saved 0.04 ms slower than with Cista++ `master`, which does
   not clear deleted entries (section 10.5).
-- Loading `recs` takes 8% longer in C++17 than with Cista++ `master`, with fewer
-  instructions.
+- Loading `recs` in C++17 takes about as long as with Cista++ `master`: 0.95 and 0.93 ms at
+  `-O2`, 0.84 and 0.86 ms at `-O3`, measured on 2027-01-01.
 - Treat differences below about 10% as noise. Instruction counts are stable: the ones of
   the engine are in `tools/bench/results-engine.txt`.
 
@@ -1025,6 +1142,25 @@ virtual machines do not offer. There, run every benchmark program through
 `tools/bench/count_instructions.py`, which counts with callgrind; the CI job does so.
 Or pass `--allow-missing-counts`: only the bytes are compared then.
 
+To find out if a change makes something slower, compare it with the version before, not with
+an older Cista. Build both with the same `runtime.cc` (new workloads can change how GCC
+inlines the others), and allow less: `--tolerance 0.01 --slack 2`. Two runs of the same
+program differ by less than 0.3%.
+
+`tools/bench/containers.cc` measures the containers in memory, without saving or loading:
+hash tables, strings, vectors, bit sets and the `rtree`. It prints the same columns, so
+`compare.py` can check it, too:
+
+```sh
+g++-16 -std=c++17 -O2 -DNDEBUG -Iinclude tools/bench/containers.cc -o "$tmp/containers"
+taskset -c 6 "$tmp/containers" > "$tmp/containers.txt"
+python3 tools/bench/compare.py --baseline tools/bench/baseline-containers-cxx17.txt \
+  "$tmp/containers.txt"
+```
+
+The CMake targets are `cista-bench-runtime` and `cista-bench-containers`, with `-26` for
+C++26.
+
 `tools/bench/wide_structs.py` measures compile time. Its default is `-O0`, and
 `--perf` needs the `perf` tool. The four rows of the table in section 11.2:
 
@@ -1049,13 +1185,21 @@ ws --std c++26 --flags=-freflection      # reflection engine
 | `crafted_buffer_test.cc` | Buffers with overlapping objects are rejected, and corrupted ones never cause an access outside the buffer |
 | `loadable_types_test.cc` | One function for a type is enough to load it, also a `serialize` for one target or mode only. The value of a `strong` is converted, checked and freed, unless you have a function for the `strong` type. What to do for a target that Cista does not know |
 | `rtree_test.cc` | Every tree that `insert` and `delete` leave behind can be loaded, and nothing of a deleted entry reaches a buffer. A node is saved with few writes, and holds the entries in use and zeros |
-| `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know |
-| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly. Errors of a full disk are reported |
+| `save_target_test.cc` | The bytes are the same for new and used buffers, for a file, and for a target that Cista does not know. They do not depend on where the blocks are in memory |
+| `file_test.cc`, `buffer_test.cc` | Objects larger than the cache of a file, or than one part of a copy, are saved correctly, also behind existing content. Random writes to the cache give the same bytes as in memory. Errors of a full disk are reported, wherever they happen. After an exception, a file does not use the object any more |
+| `mmap_test.cc` | The file has its final size and content when the mapping is destroyed; saving behind other content, with and without unused space; a full disk leaves the file as it was |
+| `deep_check_test.cc` | `DEEP_CHECK` checks targets that are next to each other, in the last byte, or at the same address with several types, also if there are many. With `UNCHECKED`, a target can be outside of the buffer |
+| `visited_objects_test.cc` | The set and the bits of `DEEP_CHECK` together remember the same objects as a plain `std::set`, also for addresses outside of the buffer and without alignment |
+| `indexed_pointer_test.cc` | Pointers into many indexed vectors are found, whatever the order of their memory, and also if the element is saved a second time later |
+| `equality_test.cc` | `equal_to` and the operators of strings compare values, not memory: padding, NaN, -0.0, offset pointers, bytes behind the end of a string |
+| `hash_table_copy_test.cc` | A copied hash table is independent, has the same entries and the capacity of a new table with these entries, also if the table has been loaded or has pointers as keys. An exception while copying loses no memory. `reserve()` gives the capacity of a table that has grown, and no entry moves afterwards. After random changes, no entry is lost when deleted slots are made free, and a large table does not grow because of them |
+| `zero_padding_test.cc` | `ZERO_PADDING` clears every byte of padding and no other one |
+| `range_table_test.cc` | The table of indexed vectors agrees with a `std::map`, for any order, overlap and equal addresses |
 | `pointer_table_test.cc` | Pointers that are resolved at the end find the same objects as pointers that are resolved at once |
 | `ctrl_bytes_test.cc` | Reading eight control bytes at a time gives the same result as reading one, for every value at every position |
 | `prediction_test.cc` | Whatever is loaded with the prediction passes the usual checks, too: with every byte of several buffers changed. Valid buffers in another order are still loaded |
 | `block_order_test.cc` | `serialize()` and `deserialize()` have the same order. Buffers in another order get the second pass, and can still be loaded |
-| `byte_order_test.cc` | Converting 32 bytes at a time gives the same bytes as converting every number |
+| `byte_order_test.cc` | Converting 32 bytes at a time gives the same bytes as converting every number and clearing every gap |
 | `large_array_test.cc` | Large arrays do not exceed compiler limits |
 | `cista-compile-fail-test` | 55 files that must fail with their expected message, among them every way to read a bit-field without reflection, and loading types that Cista cannot read |
 | `cista-test-mixed-backends` | Two backends linked into one program |
@@ -1199,8 +1343,10 @@ Paths are relative to `include/cista/`.
 | `engine/memory_target.h` | Saving directly to memory |
 | `engine/prefetch.h` | Loading scattered blocks ahead |
 | `engine/predict.h` | Predicting where the blocks are |
-| `engine/byte_order.h` | Converting whole structs to another byte order |
+| `engine/byte_order.h` | Converting whole structs to another byte order, and clearing their padding |
 | `engine/pointer_table.h` | Resolving non-owning pointers at the end |
+| `engine/range_table.h` | Finding the indexed vector that a pointer points into |
+| `engine/visited_objects.h` | Which objects `DEEP_CHECK` has already visited |
 | `engine/ctrl_bytes.h` | The control bytes of hash tables, eight at a time |
 | `engine/padding.h` | Padding of `cista_members()` types |
 | `engine/byte_range.h` | A range of bytes in an object |
@@ -1213,7 +1359,7 @@ Paths are relative to `include/cista/`.
 | `targets/file.h` | Writing to a file, and its cache |
 | `huge_pages.h` | Asking Linux for pages of 2 MB |
 | `serialization.h` | Public functions, contexts, and the code that runs |
-| `attributes.h` | `CISTA_COLD`, `CISTA_INDETERMINATE` |
+| `attributes.h` | `CISTA_COLD`, `CISTA_NEVER_INLINE`, `CISTA_INDETERMINATE` |
 
 Outside of it: `tools/to_tuple_generator` generates `to_tuple.h`, `tools/bench` has the
 benchmarks, and `tools/fuzz/replay_main.cc` is the replay driver of the fuzz targets.

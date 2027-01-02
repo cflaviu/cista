@@ -4,16 +4,21 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
 
 #include "cista/aligned_alloc.h"
+#include "cista/attributes.h"
 #include "cista/bit_counting.h"
 #include "cista/containers/ptr.h"
 #include "cista/decay.h"
+#include "cista/engine/ctrl_bytes.h"
 #include "cista/exception.h"
 #include "cista/hash.h"
+#include "cista/huge_pages.h"
 #include "cista/type_traits.h"
 
 namespace cista {
@@ -48,6 +53,7 @@ struct hash_storage {
   using h2_t = std::uint8_t;
   static constexpr size_type const WIDTH = 8U;
   static constexpr std::size_t const ALIGNMENT = alignof(T);
+  static constexpr std::size_t const MIN_LARGE_BLOCK = 4U * 1024U * 1024U;
 
   template <typename Key>
   hash_t compute_hash(Key const& k) {
@@ -257,6 +263,15 @@ struct hash_storage {
     return (capacity == 7U) ? 6U : capacity - (capacity / 8U);
   }
 
+  // The capacity of a table that has grown step by step to n entries.
+  static constexpr size_type capacity_for(size_type const n) noexcept {
+    if (n == 0U) {
+      return 0U;
+    }
+    auto const capacity = normalize_capacity(n);
+    return capacity_to_growth(capacity) < n ? capacity * 2U + 1U : capacity;
+  }
+
   constexpr hash_storage() = default;
 
   hash_storage(std::initializer_list<T> init) {
@@ -273,10 +288,25 @@ struct hash_storage {
     other.reset();
   }
 
-  hash_storage(hash_storage const& other) {
-    if (other.size() != 0U) {
-      for (const auto& v : other) {
-        emplace(v);
+  // If a copy of an entry throws an exception, the destructor cleans up.
+  hash_storage(hash_storage const& other) : hash_storage() {
+    if (other.size_ == 0U) {
+      return;
+    }
+    // Every entry can stay in its slot, except in two cases:
+    //   - There are deleted slots, or the table is larger than a new one. All
+    //   of
+    //     its slots would be a part of every buffer.
+    //   - The table has been loaded. Its entries may have other hashes now:
+    //     pointers are hashed by their address.
+    auto const capacity = capacity_for(other.size_);
+    if (other.self_allocated_ && other.capacity_ == capacity &&
+        other.growth_left_ == capacity_to_growth(capacity) - other.size_) {
+      copy_slots(other);
+    } else {
+      reserve(other.size_);
+      for (auto const& entry : other) {
+        insert_copy(entry);
       }
     }
   }
@@ -411,6 +441,22 @@ struct hash_storage {
   void insert(InputIt first, InputIt last) {
     for (; first != last; ++first) {
       emplace(*first);
+    }
+  }
+
+  // Makes space for n entries in total, including the ones that are there.
+  // Inserting them does not move any entry afterwards, unless others are
+  // erased in between.
+  void reserve(size_type const n) {
+    if (n <= size_ || n - size_ <= growth_left_) {
+      return;
+    }
+    // With deleted slots, the table can be large enough already.
+    auto const needed = capacity_for(n);
+    if (needed > capacity_ || capacity_ < WIDTH) {
+      resize(needed > capacity_ ? needed : capacity_);
+    } else {
+      drop_deleted();
     }
   }
 
@@ -595,8 +641,101 @@ struct hash_storage {
         static_cast<ctrl_t>(c);
   }
 
-  void rehash_and_grow_if_necessary() {
-    resize(capacity_ == 0U ? 1U : capacity_ * 2U + 1U);
+  CISTA_NEVER_INLINE void rehash_and_grow_if_necessary() {
+    // If enough of the slots are only deleted, they can be used again. A table
+    // in the cache is faster if it grows: most entries are then found at once.
+    if (capacity_ > WIDTH && block_size(capacity_) >= MIN_LARGE_BLOCK &&
+        size_ <= capacity_ / 8U * 5U) {
+      drop_deleted();
+    } else {
+      resize(capacity_ == 0U ? 1U : capacity_ * 2U + 1U);
+    }
+  }
+
+  // Makes deleted slots free, without other memory. Entries move to where they
+  // would be in a new table of this size, at least WIDTH slots.
+  void drop_deleted() {
+    auto* const entries = ptr_cast(entries_);
+    auto* const ctrl = ptr_cast(ctrl_);
+
+    // DELETED now means: the entry in this slot has to be looked at.
+    for (size_type i = 0U; i != capacity_ + 1U; i += WIDTH) {
+      auto x = group_t{};
+      std::memcpy(&x, ctrl + i, WIDTH);
+      auto const not_full = x & group::MSBS;
+      x = (~not_full + (not_full >> 7U)) & ~group::LSBS;
+      std::memcpy(ctrl + i, &x, WIDTH);
+    }
+    std::memcpy(ctrl + capacity_ + 1U, ctrl, WIDTH);
+    ctrl[capacity_] = END;
+
+    for (size_type i = 0U; i != capacity_; ++i) {
+      while (is_deleted(ctrl[i])) {
+        auto const hash = compute_hash(GetKey()(entries[i]));
+        auto const target = find_first_non_full(hash).offset_;
+        auto const group_of = [&](size_type const slot) {
+          return ((slot - h1(hash)) & capacity_) / WIDTH;
+        };
+        if (group_of(target) == group_of(i)) {
+          // A search looks at all slots of a group at once.
+          set_ctrl(i, h2(hash));
+        } else if (is_empty(ctrl[target])) {
+          new (entries + target) T(std::move(entries[i]));
+          entries[i].~T();
+          set_ctrl(target, h2(hash));
+          set_ctrl(i, static_cast<h2_t>(EMPTY));
+        } else {
+          // Look at the other entry next, which is in slot i now.
+          auto tmp = T(std::move(entries[target]));
+          entries[target].~T();
+          new (entries + target) T(std::move(entries[i]));
+          entries[i].~T();
+          new (entries + i) T(std::move(tmp));
+          set_ctrl(target, h2(hash));
+        }
+      }
+    }
+    reset_growth_left();
+  }
+
+  // For a table without memory.
+  void copy_slots(hash_storage const& other) {
+    allocate_entries(other.capacity_);
+    auto* const entries = ptr_cast(entries_);
+    auto const* const other_entries = ptr_cast(other.entries_);
+    if constexpr (std::is_trivially_copyable_v<T> &&
+                  std::is_copy_constructible_v<T>) {
+      std::memcpy(static_cast<void*>(entries), other_entries,
+                  block_size(other.capacity_));
+    } else {
+      // A control byte is set after its entry: clear() only finds complete
+      // ones.
+      auto* const ctrl = ptr_cast(ctrl_);
+      auto const* const other_ctrl = ptr_cast(other.ctrl_);
+      detail::for_each_full<false>(other_ctrl,
+                                   static_cast<std::size_t>(other.capacity_),
+                                   [&](std::size_t const i) {
+                                     new (entries + i) T(other_entries[i]);
+                                     ctrl[i] = other_ctrl[i];
+                                   });
+      std::memcpy(ctrl, other_ctrl,
+                  static_cast<std::size_t>(other.capacity_) + 1U + WIDTH);
+    }
+    size_ = other.size_;
+    growth_left_ = other.growth_left_;
+  }
+
+  // For a table that has space for the entry, and no deleted slots.
+  void insert_copy(T const& entry) {
+    auto const hash = compute_hash(GetKey()(entry));
+    if (find_index(GetKey()(entry), hash).has_value()) {
+      return;
+    }
+    auto const i = find_first_non_full(hash).offset_;
+    new (entries_ + i) T(entry);
+    set_ctrl(i, h2(hash));
+    ++size_;
+    --growth_left_;
   }
 
   void reset_growth_left() noexcept {
@@ -608,21 +747,36 @@ struct hash_storage {
     ctrl_[capacity_] = END;
   }
 
-  void initialize_entries() {
-    self_allocated_ = true;
-    auto const size = static_cast<size_type>(
-        capacity_ * sizeof(T) + (capacity_ + 1U + WIDTH) * sizeof(ctrl_t));
-    entries_ = reinterpret_cast<T*>(
-        CISTA_ALIGNED_ALLOC(ALIGNMENT, static_cast<std::size_t>(size)));
-    if (entries_ == nullptr) {
+  // The entries, and the control bytes behind them.
+  static constexpr std::size_t block_size(size_type const capacity) noexcept {
+    return static_cast<std::size_t>(capacity * sizeof(T) +
+                                    (capacity + 1U + WIDTH) * sizeof(ctrl_t));
+  }
+
+  // Replaces the entries by free slots, without destroying them. Changes
+  // nothing if there is not enough memory.
+  void allocate_entries(size_type const capacity) {
+    constexpr auto const max_capacity =
+        (static_cast<size_type>(std::numeric_limits<std::ptrdiff_t>::max()) -
+         ALIGNMENT - 1U - WIDTH) /
+        (sizeof(T) + sizeof(ctrl_t));
+    auto* const entries = capacity > max_capacity
+                              ? nullptr
+                              : reinterpret_cast<T*>(CISTA_ALIGNED_ALLOC(
+                                    ALIGNMENT, block_size(capacity)));
+    if (entries == nullptr) {
       throw_exception(std::bad_alloc{});
     }
+    use_huge_pages(entries, block_size(capacity));
 #if defined(CISTA_ZERO_OUT)
-    std::memset(entries_, 0, size);
+    std::memset(static_cast<void*>(entries), 0, block_size(capacity));
 #endif
-    ctrl_ = reinterpret_cast<ctrl_t*>(
-        reinterpret_cast<std::uint8_t*>(ptr_cast(entries_)) +
-        capacity_ * sizeof(T));
+    entries_ = entries;
+    ctrl_ = reinterpret_cast<ctrl_t*>(reinterpret_cast<std::uint8_t*>(entries) +
+                                      static_cast<std::size_t>(capacity) *
+                                          sizeof(T));
+    capacity_ = capacity;
+    self_allocated_ = true;
     reset_ctrl();
     reset_growth_left();
   }
@@ -633,8 +787,7 @@ struct hash_storage {
     auto const old_capacity = capacity_;
     auto const old_self_allocated = self_allocated_;
 
-    capacity_ = new_capacity;
-    initialize_entries();
+    allocate_entries(new_capacity);
 
     for (size_type i = 0U; i != old_capacity; ++i) {
       if (is_full(old_ctrl[i])) {

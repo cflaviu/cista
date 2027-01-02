@@ -1,10 +1,11 @@
 #pragma once
 
-// Converts whole structs to another byte order.
+// Saves and loads whole structs of numbers that are not copied as they are.
 //
 // If a struct only contains numbers, its big-endian form has the same bytes in
 // another order. Reflection knows this order at compile time. So one
-// instruction can convert 32 bytes, whatever members they belong to. Loading
+// instruction can convert 32 bytes, whatever members they belong to. The same
+// instruction can set bytes to 0, for the padding with ZERO_PADDING. Loading
 // uses the same order as saving: it is its own inverse.
 
 #include <cstddef>
@@ -69,23 +70,43 @@ consteval bool reverse_numbers(std::vector<std::size_t>& order,
   }
 }
 
+// What has to be done with the bytes of a struct.
+enum class byte_change : std::uint8_t {
+  reverse_numbers = 1U,
+  clear_padding = 2U,
+  both = 3U
+};
+
+consteval bool includes(byte_change const a, byte_change const b) {
+  return (std::to_underlying(a) & std::to_underlying(b)) != 0U;
+}
+
 // For the smallest number of blocks of 32 bytes that consist of complete T's:
-// which byte of the same half of a block goes to every place. Empty if this is
-// not possible for a T.
-template <typename T>
+// which byte of the same half of a block goes to every place, or kZeroByte.
+// Empty if this is not possible for a T.
+template <typename T, byte_change Change>
 consteval std::span<std::uint8_t const> find_byte_order() {
   constexpr auto const kSize = std::lcm(sizeof(T), std::size_t{32U});
   constexpr auto const kHalf = std::size_t{16U};
+  constexpr auto const kZeroByte = std::uint8_t{0x80U};
   if (kSize > 2048U) {
     return {};
   }
-  auto order = std::vector<std::size_t>(kSize);
-  std::ranges::iota(order, std::size_t{0U});
+  auto const in_place = [] {
+    auto r = std::vector<std::size_t>(kSize);
+    std::ranges::iota(r, std::size_t{0U});
+    return r;
+  }();
+  auto reversed = in_place;
   for (auto i = std::size_t{0U}; i != kSize; i += sizeof(T)) {
-    if (!reverse_numbers<T>(order, i)) {
+    // Also if nothing has to be reversed: for other types, the bytes of the
+    // padding can depend on the value.
+    if (!reverse_numbers<T>(reversed, i)) {
       return {};
     }
   }
+  auto const& order =
+      includes(Change, byte_change::reverse_numbers) ? reversed : in_place;
   auto r = std::vector<std::uint8_t>{};
   for (auto i = std::size_t{0U}; i != kSize; ++i) {
     if (order[i] / kHalf != i / kHalf) {
@@ -93,18 +114,27 @@ consteval std::span<std::uint8_t const> find_byte_order() {
     }
     r.push_back(static_cast<std::uint8_t>(order[i] % kHalf));
   }
+  if constexpr (includes(Change, byte_change::clear_padding)) {
+    for (auto const& padding : padding_v<T>) {
+      for (auto i = padding.offset_; i < kSize; i += sizeof(T)) {
+        std::ranges::fill_n(r.begin() + static_cast<std::ptrdiff_t>(i),
+                            static_cast<std::ptrdiff_t>(padding.size_),
+                            kZeroByte);
+      }
+    }
+  }
   return std::define_static_array(r);
 }
 
-template <typename T>
-inline constexpr auto const byte_order_v = find_byte_order<T>();
+template <typename T, byte_change Change>
+inline constexpr auto const byte_order_v = find_byte_order<T, Change>();
 
-// Converts n times the blocks that byte_order_v<T> is for.
-template <typename T>
+// Converts n times the blocks that byte_order_v<T, Change> is for.
+template <typename T, byte_change Change>
 [[gnu::target("avx2"), gnu::noinline]] void convert_blocks(
     std::uint8_t* to, std::uint8_t const* from, std::size_t n) {
   using block = char [[gnu::vector_size(32)]];
-  constexpr auto const order = byte_order_v<T>;
+  constexpr auto const order = byte_order_v<T, Change>;
   for (; n != 0U; --n, from += order.size(), to += order.size()) {
 #pragma GCC unroll 64
     for (auto i = std::size_t{0U}; i != order.size(); i += sizeof(block)) {
@@ -119,27 +149,36 @@ template <typename T>
 
 // Converts the first elements, as many as possible, and returns their number.
 // They can stay where they are (to == from).
-template <typename T>
-std::size_t convert_byte_order(void* const to, T const* const from,
-                               std::size_t const n) {
-  constexpr auto const n_elements = byte_order_v<T>.size() / sizeof(T);
+template <byte_change Change, typename T>
+std::size_t convert_elements(void* const to, T const* const from,
+                             std::size_t const n) {
+  constexpr auto const n_elements = byte_order_v<T, Change>.size() / sizeof(T);
   if (n < n_elements || !__builtin_cpu_supports("avx2")) {
     return 0U;
   }
-  convert_blocks<T>(static_cast<std::uint8_t*>(to),
-                    reinterpret_cast<std::uint8_t const*>(from),
-                    n / n_elements);
+  convert_blocks<T, Change>(static_cast<std::uint8_t*>(to),
+                            reinterpret_cast<std::uint8_t const*>(from),
+                            n / n_elements);
   return n / n_elements * n_elements;
 }
 
-// True if saving a T only changes the order of its bytes.
+// What saving does with the bytes of a struct that it does not copy as it is.
+template <typename Ctx>
+inline constexpr auto const saved_byte_change_v =
+    !zero_padding_v<Ctx>                        ? byte_change::reverse_numbers
+    : !endian_conversion_necessary<Ctx::MODE>() ? byte_change::clear_padding
+                                                : byte_change::both;
+
+// True if saving a T only changes the order of its bytes, or sets the padding
+// to 0.
 template <typename Ctx, typename T>
-consteval bool ser_only_reorders() {
-  if constexpr (!endian_conversion_necessary<Ctx::MODE>()) {
+consteval bool ser_only_converts() {
+  if constexpr (!endian_conversion_necessary<Ctx::MODE>() &&
+                !zero_padding_v<Ctx>) {
     return false;
-  } else if constexpr (ser_verbatim_v<typename Ctx::in_native_order, T> &&
+  } else if constexpr (ser_verbatim_v<typename Ctx::copies_numbers, T> &&
                        saved_by_cista_v<Ctx, T>) {
-    return !byte_order_v<T>.empty();
+    return !byte_order_v<T, saved_byte_change_v<Ctx>>.empty();
   } else {
     return false;
   }
@@ -153,7 +192,7 @@ consteval bool des_only_reorders() {
     return false;
   } else if constexpr (des_verbatim_v<typename Ctx::in_native_order, T> &&
                        loaded_by_cista_v<Ctx, T>) {
-    return !byte_order_v<T>.empty();
+    return !byte_order_v<T, byte_change::reverse_numbers>.empty();
   } else {
     return false;
   }
@@ -161,13 +200,18 @@ consteval bool des_only_reorders() {
 
 #else
 
-template <typename T>
-constexpr std::size_t convert_byte_order(void*, T const*, std::size_t) {
+enum class byte_change : std::uint8_t { reverse_numbers };
+
+template <typename Ctx>
+inline constexpr auto const saved_byte_change_v = byte_change::reverse_numbers;
+
+template <byte_change, typename T>
+constexpr std::size_t convert_elements(void*, T const*, std::size_t) {
   return 0U;
 }
 
 template <typename Ctx, typename T>
-consteval bool ser_only_reorders() {
+consteval bool ser_only_converts() {
   return false;
 }
 

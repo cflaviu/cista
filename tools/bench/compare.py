@@ -3,18 +3,22 @@
 
   compare.py --baseline baseline.txt current.txt [more.txt ...]
              [--targets targets.txt] [--exceptions exceptions.txt]
-             [--tolerance 0.05]
+             [--tolerance 0.05] [--slack 64]
              [--allow-missing-counts]
 
 Inputs are outputs of cista-bench-runtime. Checks:
   1. every file reports the same bytes and output hash per workload
      (wire compatibility across backends);
   2. no file executes more instructions than the baseline on any operation,
-     within the tolerance (never slower than today's code);
+     within the tolerance and the slack (never slower than today's code);
   3. optionally, the instruction counts stay at or below absolute targets,
      given as lines "workload operation max_instructions".
 Operations in the exceptions file (same format) have to stay below the limit
 that it gives them, instead of check 2.
+
+To compare two versions of the same code, build and run both on one machine and
+use small values, such as --tolerance 0.02 --slack 4. With the default values,
+an operation of 100 instructions may take 69 more.
 
 Instruction counts are used because wall time is too noisy. A benchmark that
 could not count (no perf_event_open: it prints -1) fails checks 2 and 3,
@@ -62,6 +66,8 @@ def main():
     ap.add_argument("--targets")
     ap.add_argument("--exceptions")
     ap.add_argument("--tolerance", type=float, default=0.05)
+    ap.add_argument("--slack", type=int, default=64,
+                    help="instructions that are always allowed on top")
     ap.add_argument("--allow-missing-counts", action="store_true")
     ap.add_argument("current", nargs="+")
     args = ap.parse_args()
@@ -97,7 +103,7 @@ def main():
                 ratio = c["instr"] / max(b["instr"], 1)
                 status = "ok"
                 max_instr = exceptions.get(
-                    key, b["instr"] * (1.0 + args.tolerance) + 64)
+                    key, b["instr"] * (1.0 + args.tolerance) + args.slack)
                 if c["instr"] > max_instr:
                     status = "SLOWER"
                     failures += 1

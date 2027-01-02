@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -832,4 +833,120 @@ TEST_CASE("vector copies elements that are vectors of any") {
   assigned = v;
   check(assigned, 6U);
   check(vec(v.begin(), v.end()), 6U);
+}
+
+namespace erase_test {
+
+// Counts the objects, and does not have to be movable as bytes.
+struct counted {
+  explicit counted(std::uint32_t const x) : x_{x} { ++n_; }
+  counted(counted const& o) : x_{o.x_} { ++n_; }
+  counted(counted&& o) noexcept : x_{o.x_} {
+    o.x_ = 0U;
+    ++n_;
+  }
+  counted& operator=(counted const&) = default;
+  counted& operator=(counted&& o) noexcept {
+    x_ = o.x_;
+    if (&o != this) {
+      o.x_ = 0U;
+    }
+    return *this;
+  }
+  ~counted() { --n_; }
+
+  std::uint32_t x_;
+  static inline int n_ = 0;
+};
+
+// Erases every element of vectors with up to 20 elements.
+template <typename T, typename Make, typename IsValue>
+void check_erase(Make&& make, IsValue&& is_value) {
+  for (auto const size : {1U, 2U, 3U, 4U, 5U, 20U}) {
+    for (auto pos = 0U; pos != size; ++pos) {
+      CAPTURE(size);
+      CAPTURE(pos);
+      auto v = cista::offset::vector<T>{};
+      for (auto i = 0U; i != size; ++i) {
+        v.emplace_back(make(i));
+      }
+      auto* const r = v.erase(v.begin() + pos);
+      CHECK(r == v.begin() + pos);
+      REQUIRE(v.size() == size - 1U);
+      for (auto i = 0U; i != v.size(); ++i) {
+        CHECK(is_value(v[i], i < pos ? i : i + 1U));
+      }
+      v.emplace_back(make(99U));
+      CHECK(is_value(v.back(), 99U));
+    }
+  }
+}
+
+}  // namespace erase_test
+
+TEST_CASE("erase at every position") {
+  using namespace erase_test;
+  namespace data = cista::offset;
+
+  auto const text = [](std::uint32_t const i) {
+    return std::to_string(i) +
+           (i % 2U == 0U ? "" : " is too long for a short string");
+  };
+  check_erase<std::uint64_t>(
+      [](std::uint32_t const i) { return std::uint64_t{i}; },
+      [](std::uint64_t const x, std::uint32_t const i) { return x == i; });
+  check_erase<data::string>(
+      [&](std::uint32_t const i) { return data::string{text(i)}; },
+      [&](data::string const& x, std::uint32_t const i) {
+        return x == text(i);
+      });
+  check_erase<data::unique_ptr<std::uint32_t>>(
+      [](std::uint32_t const i) { return data::make_unique<std::uint32_t>(i); },
+      [](auto const& x, std::uint32_t const i) { return *x == i; });
+  check_erase<data::vector<data::string>>(
+      [&](std::uint32_t const i) {
+        auto v = data::vector<data::string>{};
+        v.emplace_back(text(i));
+        return v;
+      },
+      [&](auto const& x, std::uint32_t const i) {
+        return x.size() == 1U && x[0U] == text(i);
+      });
+
+  // The distance to the target changes if an element moves.
+  auto targets = std::array<std::uint32_t, 100U>{};
+  check_erase<data::ptr<std::uint32_t>>(
+      [&](std::uint32_t const i) {
+        return data::ptr<std::uint32_t>{&targets[i]};
+      },
+      [&](auto const& x, std::uint32_t const i) { return x == &targets[i]; });
+
+  check_erase<counted>(
+      [](std::uint32_t const i) { return counted{i}; },
+      [](counted const& x, std::uint32_t const i) { return x.x_ == i; });
+  CHECK(counted::n_ == 0);
+}
+
+// Blocks of 4 MB or more may consist of pages of 2 MB.
+TEST_CASE("vector: grow to a large block") {
+  auto numbers = cista::offset::vector<std::uint64_t>{};
+  auto strings = cista::raw::vector<cista::raw::string>{};
+  constexpr auto const n = 600'000U;
+  for (auto i = 0U; i != n; ++i) {
+    numbers.push_back(i);
+    strings.emplace_back(std::to_string(i));
+  }
+  auto const copy = numbers;
+  auto const more =
+      cista::raw::vector<std::uint64_t>(n + 1U, std::uint64_t{7U});
+  auto n_wrong = 0U;
+  for (auto i = 0U; i != n; ++i) {
+    n_wrong += numbers[i] != i || copy[i] != i || more[i] != 7U ||
+                       strings[i] != std::string_view{std::to_string(i)}
+                   ? 1U
+                   : 0U;
+  }
+  CHECK(n_wrong == 0U);
+  CHECK(copy == numbers);
+  CHECK(more.size() == n + 1U);
 }

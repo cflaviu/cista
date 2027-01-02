@@ -1,6 +1,9 @@
 #include "doctest.h"
 
 #include <bitset>
+#include <random>
+#include <string>
+#include <vector>
 
 #ifdef SINGLE_HEADER
 #include "cista.h"
@@ -145,4 +148,51 @@ TEST_CASE("bitset as hash key ignores unused bits") {
   // Without unused bits, the hash is the hash of the blocks.
   auto const h = cista::hashing<bits>{}(inverted);
   CHECK(h == cista::hashing<decltype(expected.blocks_)>{}(expected.blocks_));
+}
+
+// In ascending order, every bit once, and none behind the end of the bitset.
+template <std::size_t Size>
+void check_set_bits() {
+  using bits = cista::bitset<Size>;
+  auto const check = [](bits const& b) {
+    auto expected = std::vector<std::size_t>{};
+    for (auto i = std::size_t{0U}; i != Size; ++i) {
+      if (b.test(i)) {
+        expected.push_back(i);
+      }
+    }
+    auto visited = std::vector<std::size_t>{};
+    b.for_each_set_bit([&](std::size_t const i) { visited.push_back(i); });
+    CHECK(visited == expected);
+    CHECK(b.count() == expected.size());
+  };
+
+  check(bits{});
+  check(~bits{});
+  check(bits::max());
+  for (auto i = std::size_t{0U}; i != Size; ++i) {
+    auto b = bits{};
+    b.set(i);
+    check(b);
+    check(~b);
+  }
+  auto gen = std::mt19937{1U};
+  for (auto const one_of : {2U, 10U}) {
+    auto b = bits{};
+    for (auto i = std::size_t{0U}; i != Size; ++i) {
+      b.set(i, gen() % one_of == 0U);
+    }
+    check(b);
+    check(~b);
+  }
+}
+
+TEST_CASE("bitset for_each_set_bit") {
+  check_set_bits<1U>();
+  check_set_bits<5U>();
+  check_set_bits<63U>();
+  check_set_bits<64U>();
+  check_set_bits<65U>();
+  check_set_bits<128U>();
+  check_set_bits<200U>();
 }

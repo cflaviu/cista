@@ -1,6 +1,7 @@
 #include "doctest.h"
 
 #include <cstdint>
+#include <random>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -308,4 +309,57 @@ TEST_CASE("bitvec big endian") {
   auto const* size = buf.data() + offsetof(bitvec, size_);
   CHECK(cista::byte_buf(size, size + 4U) == cista::byte_buf{0U, 0U, 0U, 65U});
   CHECK(*cista::deserialize<bitvec, kMode>(buf) == b);
+}
+
+TEST_CASE("bitvec count and for_each_set_bit") {
+  using bits = cista::raw::bitvec;
+  using positions_t = std::vector<std::size_t>;
+  auto const visit = [](auto&& for_each) -> positions_t {
+    auto visited = positions_t{};
+    for_each([&](auto const i) { visited.push_back(i); });
+    return visited;
+  };
+  auto const positions = [](bits const& b, auto&& is_set) -> positions_t {
+    auto set = positions_t{};
+    for (auto i = 0U; i != b.size(); ++i) {
+      if (is_set(i)) {
+        set.push_back(i);
+      }
+    }
+    return set;
+  };
+  // In ascending order, every bit once, and none behind the end: ~ and
+  // one_out() set the unused bits of the last block, too.
+  auto const check = [&](bits const& a, bits const& b) {
+    auto const in_a = positions(a, [&](auto const i) { return a.test(i); });
+    CHECK(a.count() == in_a.size());
+    CHECK(visit([&](auto&& fn) { a.for_each_set_bit(fn); }) == in_a);
+    CHECK(visit([&](auto&& fn) { a.for_each_set_bit(b, fn); }) ==
+          positions(a, [&](auto const i) { return a.test(i) && b.test(i); }));
+    CHECK(visit([&](auto&& fn) { a.for_each_set_bit_and_not(b, fn); }) ==
+          positions(a, [&](auto const i) { return a.test(i) && !b.test(i); }));
+  };
+
+  auto gen = std::mt19937{1U};
+  for (auto const size : {1U, 63U, 64U, 65U, 128U, 130U, 1000U}) {
+    CAPTURE(size);
+    auto ones = bits{};
+    ones.resize(size);
+    ones.one_out();
+    check(ones, ones);
+    check(ones, ~ones);
+    for (auto const one_of : {1U, 2U, 10U, 5000U}) {
+      CAPTURE(one_of);
+      auto b = bits{};
+      b.resize(size);
+      for (auto i = 0U; i != size; ++i) {
+        b.set(i, gen() % one_of == 0U);
+      }
+      check(b, ones);
+      check(ones, b);
+      check(~b, ones);
+      check(ones, ~b);
+      check(~b, b);
+    }
+  }
 }
