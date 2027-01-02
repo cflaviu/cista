@@ -30,11 +30,11 @@ What Wirebuf adds to Cista++:
     | Build (GCC 16, `-O2`) | Save | Load |
     | :--- | ---: | ---: |
     | Original Cista++ `master` ([`4d94489`](https://github.com/felixguendling/cista/commit/4d944895df53532dda89415d2ffbf3880001dad9), 2026-12-23 19:54:29 UTC), C++17 | 1.0× | 1.0× |
-    | Improved Cista++ `master` ([`b42da7b`](https://github.com/felixguendling/cista/commit/b42da7b39f1a1afdaf2beb584691ec2d4a45b951), 2026-12-30 20:52:22 UTC), C++17 | 2.0× | 7.6× |
-    | Wirebuf `main`, C++17 | 4.0× | 12× |
+    | Improved Cista++ `master` ([`b42da7b`](https://github.com/felixguendling/cista/commit/b42da7b39f1a1afdaf2beb584691ec2d4a45b951), 2026-12-30 20:52:22 UTC), C++17 | 2.1× | 7.8× |
+    | Wirebuf `main`, C++17 | 4.1× | 12× |
     | Wirebuf `main`, C++26 reflection | **7.2×** | **20×** |
 
-    The original Cista++ `master` is the last version before this work. The improved one has adopted several optimizations of this work. Compared with the improved one, saving is 3.5 times and loading 2.6 times as fast with C++26 reflection, and 1.9 and 1.6 times with C++17. Messages with a type hash gain the most. Without them, these averages are 2.7 and 2.0 times with reflection, and 1.5 and 1.2 times with C++17. Files are not included: saving 30,000 records with strings and vectors to one is more than 200 times as fast as with the improved Cista++ `master`. A few cases are slower. See the [measurements](docs/cpp26-implementation.md#11-performance) and the [performance report](docs/cpp26-performance-report.md).
+    The original Cista++ `master` is the last version before this work. The improved one has adopted several optimizations of this work. Compared with the improved one, saving is 3.4 times and loading 2.6 times as fast with C++26 reflection, and 2.0 and 1.6 times with C++17. Messages with a type hash gain the most. Without them, these averages are 2.7 and 2.0 times with reflection, and 1.5 and 1.2 times with C++17. Files are not included: saving 30,000 records with strings and vectors to one is more than 300 times as fast as with the improved Cista++ `master`. The averages do not include these gains over it in C++17 either: loading a graph with `DEEP_CHECK` is 13 times as fast, loading a vector of bools 48 times, copying a hash map 60 times, and searching an `rtree` 3.2 times. A few cases are slower. See the [measurements](docs/cpp26-implementation.md#11-performance) and the [performance report](docs/cpp26-performance-report.md).
 
 What stays the same: the code still uses the names of Cista++, such as the namespace `cista`, the include path `cista/` and the `CISTA_` macros. The serialized format has not changed either.
 
