@@ -577,9 +577,22 @@ struct basic_rtree {
     }
   }
 
+  // The entry of a branch that was used last. This is only faster, so very deep
+  // levels have no hint.
+  std::uint32_t path_hint(std::uint32_t const depth) const noexcept {
+    return depth < m_.path_hint_.size() ? m_.path_hint_[depth] : 0U;
+  }
+
+  void set_path_hint(std::uint32_t const depth,
+                     std::uint32_t const i) noexcept {
+    if (depth < m_.path_hint_.size()) {
+      m_.path_hint_[depth] = i;
+    }
+  }
+
   std::uint32_t node_choose(node const& search_node, rect const& search_rect,
                             std::uint32_t const depth) {
-    auto const h = m_.path_hint_[depth];
+    auto const h = path_hint(depth);
     if (h < search_node.count_) {
       if (search_node.rects_[h].contains(search_rect)) {
         return h;
@@ -589,14 +602,14 @@ struct basic_rtree {
     // Take a quick look for the first node that contain the rect.
     for (auto i = 0U; i != search_node.count_; ++i) {
       if (search_node.rects_[i].contains(search_rect)) {
-        m_.path_hint_[depth] = i;
+        set_path_hint(depth, i);
         return i;
       }
     }
 
     // Fallback to using che "choose least enlargment" algorithm.
     auto const i = search_node.choose_least_enlargement(search_rect);
-    m_.path_hint_[depth] = i;
+    set_path_hint(depth, i);
     return i;
   }
 
@@ -754,7 +767,7 @@ struct basic_rtree {
       return;
     }
 
-    auto h = m_.path_hint_[depth];
+    auto h = path_hint(depth);
     auto crect = rect{};
     if (h < delete_node.count_) {
       if (delete_node.rects_[h].contains(input_rect)) {
@@ -789,7 +802,7 @@ struct basic_rtree {
         shrunk = true;
         return;
       }
-      m_.path_hint_[depth] = h;
+      set_path_hint(depth, h);
       if (shrunk) {
         shrunk = !delete_node.rects_[h].equals(crect);
         if (shrunk) {
@@ -893,13 +906,15 @@ struct basic_rtree {
       return &get_node(idx);
     };
 
+    // At most 64 levels, because each one needs space on the stack. (With a
+    // constant instead of size(), GCC unrolls is_valid_subtree() in another
+    // way, which takes 50 % more instructions.)
     auto n_entries = std::uint64_t{0U};
     if (m_.root_ == node_idx_t::invalid()) {
       if (m_.height_ != 0U) {
         return false;
       }
-    } else if (m_.height_ == 0U ||  // every level of branches has a path hint
-               m_.height_ > m_.path_hint_.size() + 1U ||
+    } else if (m_.height_ == 0U || m_.height_ > 4U * m_.path_hint_.size() ||
                !is_valid_subtree(visit, m_.root_,
                                  static_cast<std::uint32_t>(m_.height_),
                                  n_entries)) {

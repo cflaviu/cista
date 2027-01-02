@@ -1808,6 +1808,83 @@ TEST_CASE("rtree: search continues behind a leaf without entries") {
   }
 }
 
+namespace deep_tree_test {
+
+using tree = cista::raw::rtree<std::uint32_t, 2U, float, 4U>;
+
+// A subtree where every node on the way to the first entry is full, if is_full.
+// All others have one entry.
+tree::node_idx_t add_subtree(tree& t, unsigned const height,
+                             bool const is_full) {
+  auto const idx =
+      t.node_new(height == 1U ? tree::kind::kLeaf : tree::kind::kBranch);
+  auto const n = is_full ? 4U : 1U;
+  for (auto i = 0U; i != n; ++i) {
+    if (height == 1U) {
+      t.get_node(idx).data_[i] = t.m_.count_++;
+    } else {
+      auto const child = add_subtree(t, height - 1U, is_full && i == 0U);
+      t.get_node(idx).children_[i] = child;
+    }
+    t.get_node(idx).rects_[i] = tree::rect{{0.0F, 0.0F}, {3.0F, 3.0F}};
+  }
+  t.get_node(idx).count_ = n;
+  return idx;
+}
+
+std::vector<unsigned char> saved_tree(unsigned const height,
+                                      bool const is_full) {
+  auto t = tree{};
+  t.m_.root_ = add_subtree(t, height, is_full);
+  t.m_.height_ = height;
+  t.m_.rect_ = tree::rect{{0.0F, 0.0F}, {3.0F, 3.0F}};
+  return cista::serialize(t);
+}
+
+unsigned count(tree const& t) {
+  auto n = 0U;
+  t.search({0.0F, 0.0F}, {3.0F, 3.0F},
+           [&](tree::coord_t const&, tree::coord_t const&, std::uint32_t) {
+             ++n;
+             return true;
+           });
+  return n;
+}
+
+}  // namespace deep_tree_test
+
+// m_.path_hint_ has 16 levels. One more entry, and the tree has more.
+TEST_CASE("rtree: a tree with more levels than path hints") {
+  using namespace deep_tree_test;
+  auto buf = saved_tree(17U, true);
+  auto t = tree{*cista::deserialize<tree>(buf)};
+  auto const n = t.m_.count_;
+  REQUIRE(count(t) == n);
+
+  for (auto i = 0U; i != 100U; ++i) {
+    t.insert({1.0F, 1.0F}, {2.0F, 2.0F}, 1'000U + i);
+  }
+  CHECK(t.m_.height_ > 17U);
+  CHECK(t.cista_is_consistent());
+  CHECK(count(t) == n + 100U);
+
+  auto again = cista::serialize(t);
+  auto& copy = *cista::deserialize<tree>(again);
+  for (auto i = 0U; i != 100U; ++i) {
+    copy.delete_element({1.0F, 1.0F}, {2.0F, 2.0F}, 1'000U + i);
+  }
+  CHECK(copy.cista_is_consistent());
+  CHECK(count(copy) == n);
+}
+
+TEST_CASE("rtree: the number of levels that can be loaded") {
+  using namespace deep_tree_test;
+  auto buf = saved_tree(64U, false);
+  CHECK_NOTHROW(cista::deserialize<tree>(buf));
+  buf = saved_tree(65U, false);
+  CHECK_THROWS(cista::deserialize<tree>(buf));
+}
+
 // A change of these numbers means that the same entries are saved in another
 // tree.
 TEST_CASE("rtree: the same changes lead to the same tree") {
