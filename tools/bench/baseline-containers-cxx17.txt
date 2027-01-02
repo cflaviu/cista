@@ -1,5 +1,5 @@
 # Output of containers.cc. Measured locally: AMD Ryzen 7 7840HS, GCC 16.2, -O2 -DNDEBUG,
-# Wirebuf b02ef25 built as C++17, with the containers.cc of 8a7bac5.
+# Wirebuf b8bcb1e built as C++17, with the containers.cc of 6e60d05.
 # Instruction counts depend on the machine, the C library and the flags: only compare
 # builds with the same ones.
 # container operation ns/run instructions/run n result

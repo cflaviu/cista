@@ -1034,7 +1034,7 @@ are any.
 
 ## 11. Performance
 
-Measured on 2027-01-01 at commit `d0a162d` on an AMD Ryzen 7 7840HS with GCC 16.2, against
+Measured on 2027-01-01 at commit `b8bcb1e` on an AMD Ryzen 7 7840HS with GCC 16.2, against
 the baseline in C++17, at `-O2`. The builds ran in turn, in 9 rounds of two runs each, and
 the best time counts. Saving goes to a buffer that is used again, except for the workloads
 whose names end in `-new-buffer` and `-file`.
