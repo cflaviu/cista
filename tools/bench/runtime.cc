@@ -11,6 +11,10 @@
 // - bytes and fnv identify the output. Every backend must print the same
 //   values, so this also checks wire compatibility.
 //
+// "load" reads a new copy of the buffer each time. Some data load in a few
+// nanoseconds, whatever their size: for them, it is the average of many loads
+// of one copy.
+//
 // "save" writes to a buffer that is used again, so it has enough memory. The
 // workloads "...-new-buffer" start with an empty one, "...-file" write a file
 // and "...-mmap" a mapped file.
@@ -201,6 +205,9 @@ struct workload {
   std::function<bytes()> saved_;  // what save_ has written (not measured)
   std::function<void(bytes&)> load_;
   bool small_;  // per-call cost: repeat many times
+
+  // Only for data that load in constant time: loads n times.
+  std::function<void(bytes&, std::size_t n)> load_repeatedly_{};
 };
 
 template <typename T>
@@ -230,6 +237,22 @@ workload make_workload(std::string name, std::function<void(T&)> init,
                     do_not_optimize(p);
                   },
                   small};
+}
+
+// For plain data, which load in constant time. The time of a single load would
+// mostly show if the start of the buffer is still in the cache. Loading does
+// not change these buffers, so it can be repeated.
+template <typename T, cista::mode Mode>
+workload make_constant_load_workload(std::string name,
+                                     std::function<void(T&)> init) {
+  auto w = make_workload<T, Mode>(std::move(name), std::move(init), false);
+  w.load_repeatedly_ = [](bytes& b, std::size_t const n) {
+    for (auto i = std::size_t{0U}; i != n; ++i) {
+      auto const* const p = cista::deserialize<T, Mode>(b);
+      do_not_optimize(p);
+    }
+  };
+  return w;
 }
 
 // The other targets. Loading is not measured: it does not depend on the target.
@@ -300,21 +323,20 @@ template <typename Mode>
 void add_zero_padding_workload(std::vector<workload>& w,
                                std::size_t const scale) {
   if constexpr (has_zero_padding<Mode>::value) {
-    w.push_back(make_workload<data::vector<padded>, Mode::ZERO_PADDING>(
-        "padded-zero-padding",
-        [scale](data::vector<padded>& v) {
-          v.resize(static_cast<std::uint32_t>(1'000'000U * scale / 10U));
-          auto i = std::uint32_t{0U};
-          for (auto& p : v) {
-            std::memset(static_cast<void*>(&p), 0xFF, sizeof(p));
-            p.a = 1U;
-            p.b = i;
-            p.c = 2U;
-            p.d = i * 7ULL;
-            ++i;
-          }
-        },
-        false));
+    w.push_back(
+        make_constant_load_workload<data::vector<padded>, Mode::ZERO_PADDING>(
+            "padded-zero-padding", [scale](data::vector<padded>& v) {
+              v.resize(static_cast<std::uint32_t>(1'000'000U * scale / 10U));
+              auto i = std::uint32_t{0U};
+              for (auto& p : v) {
+                std::memset(static_cast<void*>(&p), 0xFF, sizeof(p));
+                p.a = 1U;
+                p.b = i;
+                p.c = 2U;
+                p.d = i * 7ULL;
+                ++i;
+              }
+            }));
   }
 }
 
@@ -352,7 +374,7 @@ std::vector<workload> workloads(std::size_t const scale) {
     }
   };
   w.push_back(
-      make_workload<data::vector<pod>, mode::NONE>("pods", pods, false));
+      make_constant_load_workload<data::vector<pod>, mode::NONE>("pods", pods));
   w.push_back(make_workload<data::vector<pod>, mode::SERIALIZE_BIG_ENDIAN>(
       "pods-big-endian", pods, false));
 
@@ -522,8 +544,8 @@ std::vector<workload> workloads(std::size_t const scale) {
     l.target = data::make_unique<inner>();
     l.link = l.target.get();
   };
-  w.push_back(make_workload<large_content, mode::DEEP_CHECK>(
-      "one-pointer-deep-check", large, false));
+  w.push_back(make_constant_load_workload<large_content, mode::DEEP_CHECK>(
+      "one-pointer-deep-check", large));
 
   auto const lnk = [scale](links& l) {
     auto const n = 30'000U * scale / 10U;
@@ -574,8 +596,9 @@ std::vector<workload> workloads(std::size_t const scale) {
       p.a = i++;
     }
   };
-  w.push_back(make_workload<data::vector<cista::indexed<pod>>, mode::NONE>(
-      "indexed-pods", indexed_pods, false));
+  w.push_back(
+      make_constant_load_workload<data::vector<cista::indexed<pod>>,
+                                  mode::NONE>("indexed-pods", indexed_pods));
 
   auto const ints = [scale](data::vector<std::uint32_t>& v) {
     v.resize(static_cast<std::uint32_t>(5'000'000U * scale / 10U));
@@ -707,7 +730,7 @@ int main(int argc, char** argv) {
     counter.dump(w.name_, "save", std::size_t{runs} * reps);
 
     auto const out = w.saved_();
-    std::printf("%s save %.1f %lld %zu %016llx\n", w.name_.c_str(), best_save,
+    std::printf("%s save %.2f %lld %zu %016llx\n", w.name_.c_str(), best_save,
                 save_instr, out.size(),
                 static_cast<unsigned long long>(bench::fnv(out)));
     std::fflush(stdout);
@@ -718,11 +741,32 @@ int main(int argc, char** argv) {
     // Load: every run deserializes a fresh copy (loading converts in place).
     auto best_load = std::numeric_limits<double>::max();
     auto load_instr = -1LL;
+    auto n_loads = std::size_t{0U};
     auto copies = std::vector<bench::bytes>(reps == 1U ? 1U : 64U, out);
     for (auto r = 0U; r != runs; ++r) {
       for (auto& c : copies) {
         c = out;
       }
+      if (w.load_repeatedly_) {
+        // Twice as many loads each time, until they take 1 ms. In old versions
+        // of Cista, the first one does.
+        auto ns = 0.0;
+        for (auto n = std::size_t{1U}; ns < 1e6; n *= 2U) {
+          counter.start();
+          auto const t0 = std::chrono::steady_clock::now();
+          w.load_repeatedly_(copies[0U], n);
+          auto const t1 = std::chrono::steady_clock::now();
+          auto const instr = counter.stop();
+          ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+          n_loads += n;
+          if (ns >= 1e6) {
+            best_load = std::min(best_load, ns / static_cast<double>(n));
+            load_instr = instr < 0 ? -1 : instr / static_cast<long long>(n);
+          }
+        }
+        continue;
+      }
+      n_loads += reps;
       auto elapsed = 0.0;
       auto instr_sum = 0LL;
       for (auto k = 0U; k != reps; ++k) {
@@ -744,9 +788,9 @@ int main(int argc, char** argv) {
       load_instr =
           instr_sum < 0 ? -1 : instr_sum / static_cast<long long>(reps);
     }
-    counter.dump(w.name_, "load", std::size_t{runs} * reps);
+    counter.dump(w.name_, "load", n_loads);
 
-    std::printf("%s load %.1f %lld %zu %016llx\n", w.name_.c_str(), best_load,
+    std::printf("%s load %.2f %lld %zu %016llx\n", w.name_.c_str(), best_load,
                 load_instr, out.size(),
                 static_cast<unsigned long long>(bench::fnv(out)));
     std::fflush(stdout);
