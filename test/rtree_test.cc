@@ -1810,7 +1810,7 @@ TEST_CASE("rtree: search continues behind a leaf without entries") {
 
 namespace deep_tree_test {
 
-using tree = cista::raw::rtree<std::uint32_t, 2U, float, 4U>;
+using tree = cista::offset::rtree<std::uint32_t, 2U, float, 4U>;
 
 // A subtree where every node on the way to the first entry is full, if is_full.
 // All others have one entry.
