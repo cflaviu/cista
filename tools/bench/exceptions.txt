@@ -8,6 +8,8 @@
 #     more, because it fills 4.8 MB with zeros first. That counts as 4.8 million
 #     instructions or as 0.3 million, depending on the machine's memset.
 #     The same applies to the strings of nested containers, without reflection.
+#   - Saving wide strings takes about 5 % more instructions without reflection,
+#     but not more time. The heap decides if it is a bit less or more than 5 %.
 #   - Large blocks are copied with memcpy. On some machines, callgrind counts
 #     three times as many instructions for it. This decides the counts of bools
 #     and files.
@@ -26,6 +28,7 @@ rtree save 40000000
 rtree-file save 3000000
 strings save 26000000
 strings-shuffled save 26000000
+wide-strings save 16000000
 nested-strings save 40000000
 nested-strings-shuffled save 40000000
 bools save 1300000
