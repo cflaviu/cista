@@ -748,16 +748,28 @@ int main(int argc, char** argv) {
         c = out;
       }
       if (w.load_repeatedly_) {
-        // Twice as many loads each time, until they take 1 ms. In old versions
-        // of Cista, the first one does.
-        auto ns = 0.0;
-        for (auto n = std::size_t{1U}; ns < 1e6; n *= 2U) {
-          counter.start();
+        auto const time_loads = [&](std::size_t const n) {
           auto const t0 = std::chrono::steady_clock::now();
           w.load_repeatedly_(copies[0U], n);
           auto const t1 = std::chrono::steady_clock::now();
+          return std::chrono::duration<double, std::nano>(t1 - t0).count();
+        };
+
+        // At least 1,024 loads: with a few, the clock and the counter would
+        // count as well. Old versions of Cista need more than 1 ms for one
+        // load, so one is enough there. The best of four decides, because with
+        // valgrind, the first load can take 1 ms in every version.
+        auto ns = time_loads(1U);
+        for (auto i = 0U; i != 3U; ++i) {
+          ns = std::min(ns, time_loads(1U));
+        }
+        auto n = std::size_t{ns < 1e6 ? 1'024U : 1U};
+
+        // Twice as many each time, until they take 1 ms.
+        for (ns = 0.0; ns < 1e6; n *= 2U) {
+          counter.start();
+          ns = time_loads(n);
           auto const instr = counter.stop();
-          ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
           n_loads += n;
           if (ns >= 1e6) {
             best_load = std::min(best_load, ns / static_cast<double>(n));
