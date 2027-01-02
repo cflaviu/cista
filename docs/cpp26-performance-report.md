@@ -3,7 +3,7 @@
 Run time, instruction counts and compile time of Cista++ and of Wirebuf, its fork with
 C++26 reflection. Measured on 2027-01-01.
 
-**"Wirebuf main" means its `main` branch at commit `d0a162d`.** It includes everything
+**"Wirebuf main" means its `main` branch at commit `b8bcb1e`.** It includes everything
 that sections 10.4 and 10.5 of the [implementation document](cpp26-implementation.md)
 describe.
 
@@ -24,14 +24,14 @@ one. Section 5 shows the gains over the original Cista++ master.
 **One set of measurements.** The speedups in the [README](../README.md) and in
 [section 11 of the implementation document](cpp26-implementation.md#11-performance) are
 from the same run as the ones below. Earlier versions of this report measured the older
-commit `29383e9`, with a benchmark that also timed a copy of the output. Do not compare
+commit `3a09dab`, with a benchmark that also timed a copy of the output. Do not compare
 their numbers with these.
 
 | Build | Source | Compiler flags |
 |---|---|---|
 | original Cista++ master C++17 | `master` of Cista++ (`4d94489`) | `-std=c++17` |
 | Cista++ master C++17 | improved `master` of Cista++ (`b42da7b`) | `-std=c++17` |
-| Wirebuf main C++17 | `main` of Wirebuf (`d0a162d`), with `b42da7b` merged | `-std=c++17` |
+| Wirebuf main C++17 | `main` of Wirebuf (`b8bcb1e`), with `b42da7b` merged | `-std=c++17` |
 | Wirebuf main C++26 | the same | `-std=c++26 -freflection` |
 
 The compiler is GCC 16, except where a build is marked "Clang". All builds use
@@ -467,7 +467,7 @@ Workloads:
 
 ## 8. How to reproduce
 
-Run from a checkout of commit `d0a162d` of Wirebuf. Cista++ has no such benchmark, so its
+Run from a checkout of commit `b8bcb1e` of Wirebuf. Cista++ has no such benchmark, so its
 headers are compiled with the benchmark of Wirebuf.
 
 ```sh
