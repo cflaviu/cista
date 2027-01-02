@@ -8,6 +8,7 @@
 #include <limits>
 #include <vector>
 
+#include "cista/bit_counting.h"
 #include "cista/cista_member_offset.h"
 #include "cista/containers/array.h"
 #include "cista/containers/mmap_vec.h"
@@ -15,6 +16,7 @@
 #include "cista/endian/conversion.h"
 #include "cista/engine/byte_range.h"
 #include "cista/engine/overload_tags.h"
+#include "cista/engine/rect_filter.h"
 #include "cista/io.h"
 #include "cista/mode.h"
 #include "cista/offset_t.h"
@@ -58,6 +60,14 @@ struct basic_rtree {
   static constexpr auto const kSplitMinItems =
       ((MaxItems * kSplitMinItemsPercentage) / 100) + 1;
 
+  // See detail::rect_filter.
+  static constexpr auto const kUseSse =
+      CISTA_HAS_SSE != 0 && std::is_same_v<NumType, float> && Dims == 2U;
+
+  // In smaller nodes, testing one entry after the other is as fast, and faster
+  // if the search stops early.
+  static constexpr auto const kTestsManyAtOnce = kUseSse && MaxItems >= 64U;
+
   enum class kind : std::uint8_t { kLeaf, kBranch, kEndFreeList };
 
   struct node;
@@ -87,6 +97,12 @@ struct basic_rtree {
     }
 
     bool contains(rect const& other_rect) const noexcept {
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        return detail::rect_filter::contains(other_rect.numbers())
+            .passes(numbers());
+      }
+#endif
       auto bits = 0U;
       for (auto i = 0U; i != Dims; i++) {
         bits |= (other_rect.min_[i] < min_[i]);
@@ -96,6 +112,12 @@ struct basic_rtree {
     }
 
     bool intersects(rect const& other_rect) const noexcept {
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        return detail::rect_filter::intersects(other_rect.numbers())
+            .passes(numbers());
+      }
+#endif
       auto bits = 0;
       for (auto i = 0U; i != Dims; i++) {
         bits |= other_rect.min_[i] > max_[i];
@@ -115,6 +137,12 @@ struct basic_rtree {
     }
 
     void expand(rect const& new_rect) noexcept {
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        detail::expand_rect(reinterpret_cast<float*>(this), new_rect.numbers());
+        return;
+      }
+#endif
       for (auto i = 0U; i < Dims; i++) {
         min_[i] = std::min(min_[i], new_rect.min_[i]);
         max_[i] = std::max(max_[i], new_rect.max_[i]);
@@ -149,6 +177,12 @@ struct basic_rtree {
         }
       }
       return true;
+    }
+
+    // The minimum, then the maximum.
+    NumType const* numbers() const noexcept {
+      static_assert(sizeof(rect) == 2U * Dims * sizeof(NumType));
+      return reinterpret_cast<NumType const*>(this);
     }
 
     coord_t min_{0}, max_{0};
@@ -202,7 +236,19 @@ struct basic_rtree {
     std::uint32_t choose_least_enlargement(rect const& insert_rect) const {
       auto j = 0U;
       auto j_enlarge = kInfinity;
-      for (auto i = 0U; i < count_; i++) {
+      auto i = 0U;
+#if CISTA_HAS_SSE
+      if constexpr (kUseSse) {
+        auto least =
+            detail::least_enlargement{insert_rect.numbers(), kInfinity};
+        for (; i + 4U <= count_; i += 4U) {
+          least.add_4(rects_[i].numbers());
+        }
+        j = least.index();
+        j_enlarge = least.value();
+      }
+#endif
+      for (; i < count_; i++) {
         // calculate the enlarged area
         auto const uarea = rects_[i].united_area(insert_rect);
         auto const area = rects_[i].area();
@@ -531,9 +577,22 @@ struct basic_rtree {
     }
   }
 
+  // The entry of a branch that was used last. This is only faster, so very deep
+  // levels have no hint.
+  std::uint32_t path_hint(std::uint32_t const depth) const noexcept {
+    return depth < m_.path_hint_.size() ? m_.path_hint_[depth] : 0U;
+  }
+
+  void set_path_hint(std::uint32_t const depth,
+                     std::uint32_t const i) noexcept {
+    if (depth < m_.path_hint_.size()) {
+      m_.path_hint_[depth] = i;
+    }
+  }
+
   std::uint32_t node_choose(node const& search_node, rect const& search_rect,
                             std::uint32_t const depth) {
-    auto const h = m_.path_hint_[depth];
+    auto const h = path_hint(depth);
     if (h < search_node.count_) {
       if (search_node.rects_[h].contains(search_rect)) {
         return h;
@@ -543,14 +602,14 @@ struct basic_rtree {
     // Take a quick look for the first node that contain the rect.
     for (auto i = 0U; i != search_node.count_; ++i) {
       if (search_node.rects_[i].contains(search_rect)) {
-        m_.path_hint_[depth] = i;
+        set_path_hint(depth, i);
         return i;
       }
     }
 
     // Fallback to using che "choose least enlargment" algorithm.
     auto const i = search_node.choose_least_enlargement(search_rect);
-    m_.path_hint_[depth] = i;
+    set_path_hint(depth, i);
     return i;
   }
 
@@ -581,6 +640,13 @@ struct basic_rtree {
   template <typename Fn>
   bool node_search(node const& current_node, rect const& search_rect,
                    Fn&& fn) const {
+#if CISTA_HAS_SSE
+    if constexpr (kTestsManyAtOnce) {
+      return node_search_sse(
+          current_node, detail::rect_filter::intersects(search_rect.numbers()),
+          fn);
+    }
+#endif
     if (current_node.kind_ == kind::kLeaf) {
       for (auto i = 0U; i != current_node.count_; ++i) {
         if (current_node.rects_[i].intersects(search_rect)) {
@@ -602,6 +668,52 @@ struct basic_rtree {
     }
     return true;
   }
+
+#if CISTA_HAS_SSE
+  // Tests many entries at once, then visits those that pass: fn must not change
+  // the tree. This must not make a search slower that stops early. So the first
+  // entry of a leaf is tested alone, and those of a branch up to the first one
+  // that passes.
+  template <typename Fn>
+  bool node_search_sse(node const& n, detail::rect_filter const& filter,
+                       Fn& fn) const {
+    auto const size = static_cast<std::uint32_t>(n.count_);
+    auto const passes = [&](std::uint32_t const i) {
+      return filter.passes(n.rects_[i].numbers());
+    };
+    // Visits the entries from first on.
+    auto const visit_all = [&](std::uint32_t const first, auto&& visit) {
+      for (auto i = first; i < size; i += 64U) {
+        auto bits = filter.pass_n(n.rects_[i].numbers(),
+                                  std::min(size - i, std::uint32_t{64U}));
+        for (; bits != 0U; bits &= bits - 1U) {
+          if (!visit(i + trailing_zeros(bits))) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    if (n.kind_ == kind::kLeaf) {
+      auto const visit = [&](std::uint32_t const i) {
+        return static_cast<bool>(
+            fn(n.rects_[i].min_, n.rects_[i].max_, n.data_[i]));
+      };
+      return size == 0U || ((!passes(0U) || visit(0U)) && visit_all(1U, visit));
+    }
+
+    auto const visit = [&](std::uint32_t const i) {
+      return node_search_sse(get_node(n.children_[i]), filter, fn);
+    };
+    for (auto i = 0U; i != size; ++i) {
+      if (passes(i)) {
+        return visit(i) && visit_all(i + 1U, visit);
+      }
+    }
+    return true;
+  }
+#endif
 
   template <typename Fn>
   void search(coord_t const& min, coord_t const& max, Fn&& fn) const {
@@ -655,7 +767,7 @@ struct basic_rtree {
       return;
     }
 
-    auto h = m_.path_hint_[depth];
+    auto h = path_hint(depth);
     auto crect = rect{};
     if (h < delete_node.count_) {
       if (delete_node.rects_[h].contains(input_rect)) {
@@ -690,7 +802,7 @@ struct basic_rtree {
         shrunk = true;
         return;
       }
-      m_.path_hint_[depth] = h;
+      set_path_hint(depth, h);
       if (shrunk) {
         shrunk = !delete_node.rects_[h].equals(crect);
         if (shrunk) {
@@ -794,13 +906,15 @@ struct basic_rtree {
       return &get_node(idx);
     };
 
+    // At most 64 levels, because each one needs space on the stack. (With a
+    // constant instead of size(), GCC unrolls is_valid_subtree() in another
+    // way, which takes 50 % more instructions.)
     auto n_entries = std::uint64_t{0U};
     if (m_.root_ == node_idx_t::invalid()) {
       if (m_.height_ != 0U) {
         return false;
       }
-    } else if (m_.height_ == 0U ||  // every level of branches has a path hint
-               m_.height_ > m_.path_hint_.size() + 1U ||
+    } else if (m_.height_ == 0U || m_.height_ > 4U * m_.path_hint_.size() ||
                !is_valid_subtree(visit, m_.root_,
                                  static_cast<std::uint32_t>(m_.height_),
                                  n_entries)) {

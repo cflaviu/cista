@@ -1507,6 +1507,225 @@ void check_choice() {
   }
 }
 
+// Rectangles with special values.
+template <typename T, std::uint32_t Dims, std::uint32_t MaxItems = 64U>
+struct random_rects {
+  using tree_t = cista::raw::rtree<std::uint32_t, Dims, T, MaxItems>;
+  using rect = typename tree_t::rect;
+
+  rect operator()() {
+    auto r = rect{};
+    for (auto i = 0U; i != Dims; ++i) {
+      r.min_[i] = values_[gen_() % values_.size()];
+      r.max_[i] = values_[gen_() % values_.size()];
+    }
+    return r;
+  }
+
+  std::vector<T> values_;
+  std::mt19937 gen_{1U};
+};
+
+// Without the largest numbers: with them, the result of a multiplication and a
+// subtraction depends on whether the CPU does both in one step.
+template <typename T>
+std::vector<T> values_for_areas() {
+  using limits = std::numeric_limits<T>;
+  return {T{0},
+          T{1},
+          T{2},
+          T{3},
+          T{-0.0},
+          T{-1.5},
+          limits::infinity(),
+          -limits::infinity(),
+          limits::quiet_NaN()};
+}
+
+template <typename T>
+bool same_number(T const a, T const b) {
+  return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
+
+// If one of two numbers is not a number, or if both are zeros with different
+// signs, it matters which one comes first.
+template <typename T, std::uint32_t Dims>
+void check_expand() {
+  auto make = random_rects<T, Dims>{special_values<T>()};
+  auto n_wrong = 0U;
+  for (auto i = 0U; i != 100'000U; ++i) {
+    auto const a = make();
+    auto const b = make();
+    auto r = a;
+    r.expand(b);
+    for (auto d = 0U; d != Dims; ++d) {
+      n_wrong +=
+          same_number<T>(r.min_[d], std::min(a.min_[d], b.min_[d])) &&
+                  same_number<T>(r.max_[d], std::max(a.max_[d], b.max_[d]))
+              ? 0U
+              : 1U;
+    }
+  }
+  CHECK(n_wrong == 0U);
+}
+
+// An area can be infinite or not a number.
+template <typename T, std::uint32_t Dims>
+void check_choice_of_special_values() {
+  auto make = random_rects<T, Dims>{values_for_areas<T>()};
+  using tree_t = typename decltype(make)::tree_t;
+  auto n_wrong = 0U;
+  for (auto run = 0U; run != 20'000U; ++run) {
+    auto n = typename tree_t::node{};
+    n.count_ = static_cast<decltype(n.count_)>(run % (n.rects_.size() + 1U));
+    for (auto& r : n.rects_) {  // Also those that are not in use.
+      r = make();
+    }
+    auto const inserted = make();
+    auto best = 0U;
+    auto best_enlargement = std::numeric_limits<T>::max();
+    for (auto i = 0U; i != n.count_; ++i) {
+      auto const x = static_cast<T>(n.rects_[i].united_area(inserted) -
+                                    n.rects_[i].area());
+      if (x < best_enlargement) {
+        best = i;
+        best_enlargement = x;
+      }
+    }
+    n_wrong += n.choose_least_enlargement(inserted) == best ? 0U : 1U;
+  }
+  CHECK(n_wrong == 0U);
+}
+
+// Visits the entries one after the other. Returns false if it was stopped.
+template <typename Tree, typename Fn>
+bool search_one_by_one(Tree const& t, typename Tree::node_idx_t const idx,
+                       typename Tree::rect const& r, Fn&& fn) {
+  auto const& n = t.get_node(idx);
+  for (auto i = 0U; i != n.count_; ++i) {
+    if (!intersects(n.rects_[i], r)) {
+      continue;
+    }
+    if (n.kind_ == Tree::kind::kLeaf
+            ? !fn(n.data_[i])
+            : !search_one_by_one(t, n.children_[i], r, fn)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The same entries in the same order, wherever the search stops.
+template <typename T, std::uint32_t Dims, std::uint32_t MaxItems>
+void check_search() {
+  using tree_t = cista::raw::rtree<std::uint32_t, Dims, T, MaxItems>;
+  auto gen = std::mt19937{1U};
+  auto const number = [&](unsigned const n) {
+    return static_cast<T>(gen() % n);
+  };
+  auto special = random_rects<T, Dims, MaxItems>{special_values<T>()};
+  auto const make = [&](unsigned const size) -> typename tree_t::rect {
+    auto r = typename tree_t::rect{};
+    for (auto d = 0U; d != Dims; ++d) {
+      r.min_[d] = number(1'000U);
+      r.max_[d] = r.min_[d] + number(size);
+    }
+    return r;
+  };
+
+  auto n_wrong = 0U;
+  auto n_found = 0U;
+  auto t = tree_t{};
+  // At first, the tree is a single leaf with every possible number of entries.
+  for (auto i = 0U; i != 3'000U; ++i) {
+    auto const r = i % 50U == 49U ? special() : make(20U);
+    t.insert(r.min_, r.max_, i);
+    if (i > MaxItems && i % 7U != 0U) {
+      continue;
+    }
+    auto const q = i % 4U == 0U ? special() : make(i % 4U == 1U ? 1'000U : 50U);
+    for (auto const stop_after : {1U, 2U, 1U + i % 40U, 1'000'000U}) {
+      auto expected = std::vector<std::uint32_t>{};
+      search_one_by_one(t, t.m_.root_, q, [&](std::uint32_t const x) {
+        expected.push_back(x);
+        return expected.size() != stop_after;
+      });
+      auto found = std::vector<std::uint32_t>{};
+      auto n_wrong_rects = 0U;
+      t.search(q.min_, q.max_,
+               [&](typename tree_t::coord_t const& min,
+                   typename tree_t::coord_t const& max, std::uint32_t const x) {
+                 n_wrong_rects +=
+                     intersects(typename tree_t::rect{min, max}, q) ? 0U : 1U;
+                 found.push_back(x);
+                 return found.size() != stop_after;
+               });
+      n_wrong += found == expected && n_wrong_rects == 0U ? 0U : 1U;
+      n_found += static_cast<unsigned>(found.size());
+    }
+  }
+  CHECK(n_wrong == 0U);
+  CHECK(n_found > 5'000U);
+}
+
+// The nodes and their entries, after many changes. The numbers are small
+// integers, so that every build calculates the same areas.
+template <typename T, std::uint32_t Dims, std::uint32_t MaxItems>
+std::uint64_t hash_of_tree() {
+  using tree_t = cista::raw::rtree<std::uint32_t, Dims, T, MaxItems>;
+  struct entry {
+    typename tree_t::rect rect_;
+    std::uint32_t id_;
+  };
+  auto gen = std::mt19937{1U};
+  auto t = tree_t{};
+  auto entries = std::vector<entry>{};
+  for (auto i = 0U; i != 10'000U; ++i) {
+    if (!entries.empty() && gen() % 4U == 0U) {
+      auto& e = entries[gen() % entries.size()];
+      t.delete_element(e.rect_.min_, e.rect_.max_, e.id_);
+      e = entries.back();
+      entries.pop_back();
+    } else {
+      auto e = entry{{}, i};
+      for (auto d = 0U; d != Dims; ++d) {
+        // First points that come and go, then lines at the border.
+        e.rect_.min_[d] = static_cast<T>(i < 7'000U ? gen() % 200U : i % 250U);
+        e.rect_.max_[d] = e.rect_.min_[d] + static_cast<T>(gen() % 5U);
+      }
+      t.insert(e.rect_.min_, e.rect_.max_, e.id_);
+      entries.push_back(e);
+    }
+  }
+
+  auto h = std::uint64_t{14695981039346656037ULL};
+  auto const add = [&](std::uint64_t const x) {
+    h = (h ^ x) * 1099511628211ULL;
+  };
+  auto const add_rect = [&](typename tree_t::rect const& r) {
+    for (auto d = 0U; d != Dims; ++d) {
+      add(static_cast<std::uint64_t>(r.min_[d]));
+      add(static_cast<std::uint64_t>(r.max_[d]));
+    }
+  };
+  add_rect(t.m_.rect_);
+  add(t.m_.count_);
+  add(t.m_.height_);
+  add(cista::to_idx(t.m_.root_));
+  add(cista::to_idx(t.m_.free_list_));
+  for (auto const& n : t.nodes_) {
+    add(n.count_);
+    add(static_cast<std::uint64_t>(n.kind_));
+    for (auto i = 0U; i != n.n_entries(); ++i) {
+      add_rect(n.rects_[i]);
+      add(n.kind_ == tree_t::kind::kLeaf
+              ? std::uint64_t{n.data_[i]}
+              : std::uint64_t{cista::to_idx(n.children_[i])});
+    }
+  }
+  return h;
+}
+
 }  // namespace geometry_test
 
 TEST_CASE("rtree: rectangles are compared number by number") {
@@ -1522,4 +1741,157 @@ TEST_CASE("rtree: the entry with the least enlargement") {
   geometry_test::check_choice<float, 3U>();
   geometry_test::check_choice<double, 2U>();
   geometry_test::check_choice<std::int32_t, 2U>();
+}
+
+TEST_CASE("rtree: the least enlargement with special values") {
+  geometry_test::check_choice_of_special_values<float, 2U>();
+  geometry_test::check_choice_of_special_values<float, 3U>();
+  geometry_test::check_choice_of_special_values<double, 2U>();
+}
+
+// If no entry needs less than the largest number, it is the first one.
+TEST_CASE("rtree: the largest possible enlargement") {
+  using tree_t = geometry_test::tree<float, 2U>;
+  constexpr auto const kMax = std::numeric_limits<float>::max();
+  constexpr auto const kInf = std::numeric_limits<float>::infinity();
+  auto n = tree_t::node{};
+  n.count_ = 6U;
+  n.rects_[0U] = tree_t::rect{{0.0F, 0.0F}, {0.0F, kInf}};
+  for (auto i = 1U; i != 6U; ++i) {
+    n.rects_[i] = tree_t::rect{{0.0F, 0.0F}, {0.0F, 0.0F}};
+  }
+  auto const inserted = tree_t::rect{{0.0F, 0.0F}, {kMax, 1.0F}};
+  REQUIRE(n.rects_[1U].united_area(inserted) - n.rects_[1U].area() == kMax);
+  CHECK(n.choose_least_enlargement(inserted) == 0U);
+}
+
+TEST_CASE("rtree: a rectangle grows number by number") {
+  geometry_test::check_expand<float, 2U>();
+  geometry_test::check_expand<float, 3U>();
+  geometry_test::check_expand<double, 2U>();
+  geometry_test::check_expand<std::int32_t, 2U>();
+}
+
+TEST_CASE("rtree: search visits the entries one after the other") {
+  geometry_test::check_search<float, 2U, 64U>();
+  geometry_test::check_search<float, 2U, 13U>();
+  geometry_test::check_search<float, 2U, 150U>();
+  geometry_test::check_search<float, 3U, 64U>();
+  geometry_test::check_search<double, 2U, 64U>();
+}
+
+// Deleting does not leave such a leaf, but it can be loaded.
+TEST_CASE("rtree: search continues behind a leaf without entries") {
+  using tree_t = geometry_test::tree<float, 2U>;
+  auto t = tree_t{};
+  for (auto i = 0U; i != 1'000U; ++i) {
+    auto const x = static_cast<float>(i);
+    t.insert({x, x}, {x, x}, i);
+  }
+  auto& root = t.get_node(t.m_.root_);
+  REQUIRE(root.kind_ == tree_t::kind::kBranch);
+  REQUIRE(root.count_ > 2U);
+  auto expected = std::size_t{1'000U};
+  for (auto const i : {0U, root.count_ - 1U}) {
+    auto& leaf = t.get_node(root.children_[i]);
+    REQUIRE(leaf.kind_ == tree_t::kind::kLeaf);
+    expected -= leaf.count_;
+    leaf.count_ = 0U;
+    auto n_found = std::size_t{0U};
+    t.search(
+        {0.0F, 0.0F}, {1'000.0F, 1'000.0F},
+        [&](tree_t::coord_t const&, tree_t::coord_t const&, std::uint32_t) {
+          ++n_found;
+          return true;
+        });
+    CHECK(n_found == expected);
+  }
+}
+
+namespace deep_tree_test {
+
+using tree = cista::offset::rtree<std::uint32_t, 2U, float, 4U>;
+
+// A subtree where every node on the way to the first entry is full, if is_full.
+// All others have one entry.
+tree::node_idx_t add_subtree(tree& t, unsigned const height,
+                             bool const is_full) {
+  auto const idx =
+      t.node_new(height == 1U ? tree::kind::kLeaf : tree::kind::kBranch);
+  auto const n = is_full ? 4U : 1U;
+  for (auto i = 0U; i != n; ++i) {
+    if (height == 1U) {
+      t.get_node(idx).data_[i] = t.m_.count_++;
+    } else {
+      auto const child = add_subtree(t, height - 1U, is_full && i == 0U);
+      t.get_node(idx).children_[i] = child;
+    }
+    t.get_node(idx).rects_[i] = tree::rect{{0.0F, 0.0F}, {3.0F, 3.0F}};
+  }
+  t.get_node(idx).count_ = n;
+  return idx;
+}
+
+std::vector<unsigned char> saved_tree(unsigned const height,
+                                      bool const is_full) {
+  auto t = tree{};
+  t.m_.root_ = add_subtree(t, height, is_full);
+  t.m_.height_ = height;
+  t.m_.rect_ = tree::rect{{0.0F, 0.0F}, {3.0F, 3.0F}};
+  return cista::serialize(t);
+}
+
+unsigned count(tree const& t) {
+  auto n = 0U;
+  t.search({0.0F, 0.0F}, {3.0F, 3.0F},
+           [&](tree::coord_t const&, tree::coord_t const&, std::uint32_t) {
+             ++n;
+             return true;
+           });
+  return n;
+}
+
+}  // namespace deep_tree_test
+
+// m_.path_hint_ has 16 levels. One more entry, and the tree has more.
+TEST_CASE("rtree: a tree with more levels than path hints") {
+  using namespace deep_tree_test;
+  auto buf = saved_tree(17U, true);
+  auto t = tree{*cista::deserialize<tree>(buf)};
+  auto const n = t.m_.count_;
+  REQUIRE(count(t) == n);
+
+  for (auto i = 0U; i != 100U; ++i) {
+    t.insert({1.0F, 1.0F}, {2.0F, 2.0F}, 1'000U + i);
+  }
+  CHECK(t.m_.height_ > 17U);
+  CHECK(t.cista_is_consistent());
+  CHECK(count(t) == n + 100U);
+
+  auto again = cista::serialize(t);
+  auto& copy = *cista::deserialize<tree>(again);
+  for (auto i = 0U; i != 100U; ++i) {
+    copy.delete_element({1.0F, 1.0F}, {2.0F, 2.0F}, 1'000U + i);
+  }
+  CHECK(copy.cista_is_consistent());
+  CHECK(count(copy) == n);
+}
+
+TEST_CASE("rtree: the number of levels that can be loaded") {
+  using namespace deep_tree_test;
+  auto buf = saved_tree(64U, false);
+  CHECK_NOTHROW(cista::deserialize<tree>(buf));
+  buf = saved_tree(65U, false);
+  CHECK_THROWS(cista::deserialize<tree>(buf));
+}
+
+// A change of these numbers means that the same entries are saved in another
+// tree.
+TEST_CASE("rtree: the same changes lead to the same tree") {
+  using geometry_test::hash_of_tree;
+  CHECK(hash_of_tree<float, 2U, 64U>() == 13610752111975513736ULL);
+  CHECK(hash_of_tree<float, 2U, 10U>() == 287301699788272351ULL);
+  CHECK(hash_of_tree<float, 2U, 130U>() == 16111972357572552855ULL);
+  CHECK(hash_of_tree<float, 3U, 64U>() == 14518333995489038085ULL);
+  CHECK(hash_of_tree<double, 2U, 64U>() == 13610752111975513736ULL);
 }
